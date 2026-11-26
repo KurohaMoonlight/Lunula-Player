@@ -112,6 +112,7 @@ impl CpalBackend {
         shared_muted: Arc<AtomicBool>,
         source_bit_depth: u8,
         is_dsp_active: Arc<AtomicBool>,
+        buffer_metrics: Arc<crate::system_telemetry::BufferMetricsAtomic>,
         event_tx: Option<Sender<crate::audio::types::AudioEvent>>,
     ) -> Result<(Self, Producer<f64>), Box<dyn std::error::Error + Send + Sync>> {
         let host = cpal::default_host();
@@ -185,6 +186,7 @@ impl CpalBackend {
             Arc::clone(&visualizer),
             source_bit_depth,
             Arc::clone(&is_dsp_active),
+            buffer_metrics,
             dsp_rx,
             event_tx,
             Arc::clone(&stop_signal),
@@ -261,6 +263,7 @@ impl CpalBackend {
         visualizer: Arc<VisualizerRingBuffer>,
         source_bit_depth: u8,
         _is_dsp_active: Arc<AtomicBool>,
+        buffer_metrics: Arc<crate::system_telemetry::BufferMetricsAtomic>,
         dsp_rx: Receiver<DspCommand>,
         event_tx: Option<Sender<crate::audio::types::AudioEvent>>,
         stop_signal: Arc<AtomicBool>,
@@ -273,6 +276,7 @@ impl CpalBackend {
         let muted_cb = Arc::clone(&shared_muted);
         let volume_cb = Arc::clone(&shared_volume);
         let visualizer_cb = Arc::clone(&visualizer);
+        let metrics_cb = Arc::clone(&buffer_metrics);
         let stop_signal_cb = Arc::clone(&stop_signal);
         let channels_count = config.channels as usize;
         let dev_name = device.name().unwrap_or_else(|_| "Audio Device".to_string());
@@ -336,6 +340,7 @@ impl CpalBackend {
                             &muted_cb,
                             &volume_cb,
                             &visualizer_cb,
+                            &metrics_cb.underrun_counter,
                             &mut dsp,
                             &dsp_rx,
                         );
@@ -361,6 +366,7 @@ impl CpalBackend {
                             &muted_cb,
                             &volume_cb,
                             &visualizer_cb,
+                            &metrics_cb.underrun_counter,
                             source_bit_depth,
                             &mut dsp,
                             &dsp_rx,
@@ -388,6 +394,7 @@ impl CpalBackend {
                             &muted_cb,
                             &volume_cb,
                             &visualizer_cb,
+                            &metrics_cb.underrun_counter,
                             source_bit_depth,
                             &mut dither_state,
                             &mut dsp,
@@ -413,6 +420,7 @@ impl CpalBackend {
                             &muted_cb,
                             &volume_cb,
                             &visualizer_cb,
+                            &metrics_cb.underrun_counter,
                         );
                     },
                     err_fn,
@@ -437,6 +445,7 @@ impl CpalBackend {
         muted: &AtomicBool,
         volume: &AtomicU32,
         visualizer: &VisualizerRingBuffer,
+        underrun_counter: &AtomicU32,
         dsp: &mut DspPipeline,
         dsp_rx: &Receiver<DspCommand>,
     ) {
@@ -469,12 +478,14 @@ impl CpalBackend {
 
         if channels == 2 {
             let mut temp_buf = [0.0f64; 1024];
+            let mut had_underrun = false;
             for frame_chunk in data.chunks_mut(1024) {
                 let needed = frame_chunk.len();
                 let (popped, _) = consumer.pop_partial_slice(&mut temp_buf[..needed]);
                 let popped_len = popped.len();
                 if popped_len < needed {
                     temp_buf[popped_len..needed].fill(0.0);
+                    had_underrun = true;
                 }
                 if vol <= 0.0001 || !dsp.is_chain_complete() {
                     frame_chunk.fill(0.0);
@@ -504,6 +515,9 @@ impl CpalBackend {
                 for frame in frame_chunk.chunks_exact(2) {
                     visualizer.push_stereo(frame[0], frame[1]);
                 }
+            }
+            if had_underrun {
+                underrun_counter.fetch_add(1, Ordering::Relaxed);
             }
         } else if channels == 1 {
             for out in data.iter_mut() {
@@ -563,6 +577,7 @@ impl CpalBackend {
         muted: &AtomicBool,
         volume: &AtomicU32,
         visualizer: &VisualizerRingBuffer,
+        underrun_counter: &AtomicU32,
         source_bit_depth: u8,
         dsp: &mut DspPipeline,
         dsp_rx: &Receiver<DspCommand>,
@@ -600,12 +615,14 @@ impl CpalBackend {
 
         if channels == 2 {
             let mut temp_buf = [0.0f64; 512];
+            let mut had_underrun = false;
             for frame_chunk in data.chunks_mut(512) {
                 let needed = frame_chunk.len();
                 let (popped, _) = consumer.pop_partial_slice(&mut temp_buf[..needed]);
                 let popped_len = popped.len();
                 if popped_len < needed {
                     temp_buf[popped_len..needed].fill(0.0);
+                    had_underrun = true;
                 }
                 if vol <= 0.0001 || !dsp.is_chain_complete() {
                     frame_chunk.fill(0);
@@ -636,6 +653,9 @@ impl CpalBackend {
                 for pair in temp_buf[..needed].chunks_exact(2) {
                     visualizer.push_stereo(pair[0] as f32, pair[1] as f32);
                 }
+            }
+            if had_underrun {
+                underrun_counter.fetch_add(1, Ordering::Relaxed);
             }
         } else if channels == 1 {
             for out in data.iter_mut() {
@@ -692,6 +712,7 @@ impl CpalBackend {
         muted: &AtomicBool,
         volume: &AtomicU32,
         visualizer: &VisualizerRingBuffer,
+        underrun_counter: &AtomicU32,
         source_bit_depth: u8,
         dither_state: &mut u32,
         dsp: &mut DspPipeline,
@@ -731,12 +752,14 @@ impl CpalBackend {
 
         if channels == 2 {
             let mut temp_buf = [0.0f64; 512];
+            let mut had_underrun = false;
             for frame_chunk in data.chunks_mut(512) {
                 let needed = frame_chunk.len();
                 let (popped, _) = consumer.pop_partial_slice(&mut temp_buf[..needed]);
                 let popped_len = popped.len();
                 if popped_len < needed {
                     temp_buf[popped_len..needed].fill(0.0);
+                    had_underrun = true;
                 }
                 if vol <= 0.0001 || !dsp.is_chain_complete() {
                     frame_chunk.fill(0);
@@ -767,6 +790,9 @@ impl CpalBackend {
                 for pair in temp_buf[..needed].chunks_exact(2) {
                     visualizer.push_stereo(pair[0] as f32, pair[1] as f32);
                 }
+            }
+            if had_underrun {
+                underrun_counter.fetch_add(1, Ordering::Relaxed);
             }
         } else if channels == 1 {
             for out in data.iter_mut() {
@@ -823,6 +849,7 @@ impl CpalBackend {
         muted: &AtomicBool,
         volume: &AtomicU32,
         visualizer: &VisualizerRingBuffer,
+        underrun_counter: &AtomicU32,
     ) {
         if flush_requested.swap(false, Ordering::SeqCst) {
             while consumer.pop().is_ok() {}
@@ -854,9 +881,22 @@ impl CpalBackend {
         };
 
         if channels == 2 {
+            let mut had_underrun = false;
             for frame in data.chunks_exact_mut(2) {
-                let l = consumer.pop().unwrap_or(0.0);
-                let r = consumer.pop().unwrap_or(0.0);
+                let l = match consumer.pop() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        had_underrun = true;
+                        0.0
+                    }
+                };
+                let r = match consumer.pop() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        had_underrun = true;
+                        0.0
+                    }
+                };
                 if vol <= 0.0001 {
                     frame[0] = 32768;
                     frame[1] = 32768;
@@ -866,6 +906,9 @@ impl CpalBackend {
                     frame[1] = to_u16(r * vol_f64);
                     visualizer.push_sample(((l + r) * 0.5 * vol_f64) as f32);
                 }
+            }
+            if had_underrun {
+                underrun_counter.fetch_add(1, Ordering::Relaxed);
             }
         } else if channels == 1 {
             for out in data.iter_mut() {

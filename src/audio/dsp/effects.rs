@@ -1590,7 +1590,8 @@ pub struct ParametricBandConfig {
     pub freq: f64,
     pub gain_db: f64,
     pub q: f64,
-    pub filter_type: String, // "peak", "low_shelf", "high_shelf", "hpf"
+    pub filter_type: String, // "peak", "low_shelf", "high_shelf", "hpf", "lpf", "notch"
+    pub stages: usize,       // 1 = 12 dB/oct, 2 = 24 dB/oct, 4 = 48 dB/oct (for HPF/LPF)
 }
 
 /// Generic Parametric Equalizer Effect replacing hardcoded preset names (A3)
@@ -1623,45 +1624,52 @@ impl ParametricEqEffect {
     pub fn from_preset(name: &str, sample_rate: f64) -> Self {
         let presets = crate::models::ParametricEqPreset::default_presets();
         if let Some(preset) = presets.into_iter().find(|p| p.name == name) {
-            let configs: Vec<ParametricBandConfig> = preset.bands.into_iter().map(|b| {
+            let configs: Vec<ParametricBandConfig> = preset.bands.into_iter().filter(|b| b.enabled).map(|b| {
                 let f_type = match b.filter_type {
                     crate::models::FilterType::LowShelf => "low_shelf",
                     crate::models::FilterType::HighShelf => "high_shelf",
                     crate::models::FilterType::HighPass => "hpf",
-                    _ => "peak",
+                    crate::models::FilterType::LowPass => "lpf",
+                    crate::models::FilterType::Notch => "notch",
+                    crate::models::FilterType::Peaking => "peak",
                 }.to_string();
+                let stages = match b.filter_type {
+                    crate::models::FilterType::HighPass | crate::models::FilterType::LowPass => b.slope.biquad_count(),
+                    _ => 1,
+                };
                 ParametricBandConfig {
                     freq: b.freq as f64,
-                    gain_db: if b.enabled { b.gain_db as f64 } else { 0.0 },
+                    gain_db: b.gain_db as f64,
                     q: b.q as f64,
                     filter_type: f_type,
+                    stages,
                 }
             }).collect();
             Self::new(name, configs, sample_rate)
         } else {
             let bands = match name {
                 "Vocal Clarity" => vec![
-                    ParametricBandConfig { freq: 250.0, gain_db: -2.5, q: 1.414, filter_type: "peak".to_string() },
-                    ParametricBandConfig { freq: 2000.0, gain_db: 3.0, q: 1.414, filter_type: "peak".to_string() },
-                    ParametricBandConfig { freq: 4000.0, gain_db: 3.5, q: 1.414, filter_type: "peak".to_string() },
+                    ParametricBandConfig { freq: 250.0, gain_db: -2.5, q: 1.414, filter_type: "peak".to_string(), stages: 1 },
+                    ParametricBandConfig { freq: 2000.0, gain_db: 3.0, q: 1.414, filter_type: "peak".to_string(), stages: 1 },
+                    ParametricBandConfig { freq: 4000.0, gain_db: 3.5, q: 1.414, filter_type: "peak".to_string(), stages: 1 },
                 ],
                 "Bass Boost & Warmth" | "Bass Boost Matrix" => vec![
-                    ParametricBandConfig { freq: 63.0, gain_db: 5.0, q: 1.2, filter_type: "low_shelf".to_string() },
-                    ParametricBandConfig { freq: 125.0, gain_db: 3.0, q: 1.414, filter_type: "peak".to_string() },
-                    ParametricBandConfig { freq: 250.0, gain_db: 1.5, q: 1.414, filter_type: "peak".to_string() },
+                    ParametricBandConfig { freq: 63.0, gain_db: 5.0, q: 1.2, filter_type: "low_shelf".to_string(), stages: 1 },
+                    ParametricBandConfig { freq: 125.0, gain_db: 3.0, q: 1.414, filter_type: "peak".to_string(), stages: 1 },
+                    ParametricBandConfig { freq: 250.0, gain_db: 1.5, q: 1.414, filter_type: "peak".to_string(), stages: 1 },
                 ],
                 "Air & Sparkle" => vec![
-                    ParametricBandConfig { freq: 8000.0, gain_db: 2.5, q: 1.414, filter_type: "high_shelf".to_string() },
-                    ParametricBandConfig { freq: 16000.0, gain_db: 4.0, q: 1.0, filter_type: "high_shelf".to_string() },
+                    ParametricBandConfig { freq: 8000.0, gain_db: 2.5, q: 1.414, filter_type: "high_shelf".to_string(), stages: 1 },
+                    ParametricBandConfig { freq: 16000.0, gain_db: 4.0, q: 1.0, filter_type: "high_shelf".to_string(), stages: 1 },
                 ],
                 "Warm Vinyl / Acoustic" | "Warm Tube Vintage" => vec![
-                    ParametricBandConfig { freq: 125.0, gain_db: 2.0, q: 1.414, filter_type: "peak".to_string() },
-                    ParametricBandConfig { freq: 8000.0, gain_db: -2.0, q: 1.414, filter_type: "peak".to_string() },
-                    ParametricBandConfig { freq: 16000.0, gain_db: -3.5, q: 1.0, filter_type: "peak".to_string() },
+                    ParametricBandConfig { freq: 125.0, gain_db: 2.0, q: 1.414, filter_type: "peak".to_string(), stages: 1 },
+                    ParametricBandConfig { freq: 8000.0, gain_db: -2.0, q: 1.414, filter_type: "peak".to_string(), stages: 1 },
+                    ParametricBandConfig { freq: 16000.0, gain_db: -3.5, q: 1.0, filter_type: "peak".to_string(), stages: 1 },
                 ],
                 _ => vec![
                     // Generic parametric default
-                    ParametricBandConfig { freq: 1000.0, gain_db: 0.0, q: 1.414, filter_type: "peak".to_string() },
+                    ParametricBandConfig { freq: 1000.0, gain_db: 0.0, q: 1.414, filter_type: "peak".to_string(), stages: 1 },
                 ],
             };
             Self::new(name, bands, sample_rate)
@@ -1676,14 +1684,25 @@ impl ParametricEqEffect {
             1.0
         };
 
-        self.coeffs = self.bands.iter().map(|b| {
-            match b.filter_type.as_str() {
+        let mut coeffs = Vec::new();
+        for b in &self.bands {
+            let c = match b.filter_type.as_str() {
                 "low_shelf" => BiquadCoeffs::low_shelf(b.freq, b.gain_db, self.sample_rate, b.q),
                 "high_shelf" => BiquadCoeffs::high_shelf(b.freq, b.gain_db, self.sample_rate, b.q),
                 "hpf" => BiquadCoeffs::high_pass(b.freq, self.sample_rate, b.q),
+                "lpf" => BiquadCoeffs::low_pass(b.freq, self.sample_rate, b.q),
+                "notch" => BiquadCoeffs::notch(b.freq, self.sample_rate, b.q),
                 _ => BiquadCoeffs::peaking_eq(b.freq, b.gain_db, self.sample_rate, b.q),
+            };
+            let repeat = match b.filter_type.as_str() {
+                "hpf" | "lpf" => b.stages.clamp(1, 4),
+                _ => 1,
+            };
+            for _ in 0..repeat {
+                coeffs.push(c);
             }
-        }).collect();
+        }
+        self.coeffs = coeffs;
 
         self.state_l = vec![BiquadState::default(); self.coeffs.len()];
         self.state_r = vec![BiquadState::default(); self.coeffs.len()];

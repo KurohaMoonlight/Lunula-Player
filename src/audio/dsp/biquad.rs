@@ -190,6 +190,33 @@ impl BiquadCoeffs {
         }
     }
 
+    /// Notch (Band-Stop) filter computed in double precision (f64)
+    pub fn notch(center_freq: f64, sample_rate: f64, q: f64) -> Self {
+        let safe_sr = sample_rate.max(8000.0);
+        let nyquist = safe_sr * 0.495;
+        let f0 = center_freq.clamp(10.0, nyquist);
+        let q_val = q.clamp(0.1, 30.0);
+
+        let w0 = 2.0 * std::f64::consts::PI * (f0 / safe_sr);
+        let alpha = w0.sin() / (2.0 * q_val);
+        let cos_w0 = w0.cos();
+
+        let b0 = 1.0;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+
     /// Exact Z-domain complex transfer function evaluation H(e^{jw}) = (Re, Im) at `freq` Hz.
     #[inline]
     pub fn complex_response(&self, freq: f64, sample_rate: f64) -> (f64, f64) {

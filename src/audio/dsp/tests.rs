@@ -1248,3 +1248,97 @@ fn test_stereo_matrix_modes_swap_mono_and_bauer_crossfeed() {
     assert!(r_feed[64] > 0.05, "Bauer crossfeed must feed acoustic energy to right ear, got {}", r_feed[64]);
     assert!(l_feed[64] < 0.7, "Direct path must be slightly padded to maintain overall perceived acoustic volume");
 }
+
+#[test]
+fn test_parametric_eq_lpf_notch_and_slopes() {
+    let sample_rate = 48000.0;
+    let n = 2048;
+
+    // 1. Notch at 1000 Hz attenuates 1000 Hz while passing 100 Hz cleanly
+    let mut notch_eq = ParametricEqEffect::new(
+        "Notch Test",
+        vec![ParametricBandConfig {
+            freq: 1000.0,
+            gain_db: 0.0,
+            q: 2.0,
+            filter_type: "notch".to_string(),
+            stages: 1,
+        }],
+        sample_rate,
+    );
+    let mut l_1k = vec![0.0f32; n];
+    let mut r_1k = vec![0.0f32; n];
+    let mut l_100 = vec![0.0f32; n];
+    let mut r_100 = vec![0.0f32; n];
+    for i in 0..n {
+        let t = i as f64 / sample_rate;
+        l_1k[i] = (2.0 * std::f64::consts::PI * 1000.0 * t).sin() as f32;
+        r_1k[i] = l_1k[i];
+        l_100[i] = (2.0 * std::f64::consts::PI * 100.0 * t).sin() as f32;
+        r_100[i] = l_100[i];
+    }
+    notch_eq.process_block(&mut l_1k, &mut r_1k);
+    notch_eq.reset();
+    notch_eq.process_block(&mut l_100, &mut r_100);
+
+    let peak_1k = l_1k[1024..].iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    let peak_100 = l_100[1024..].iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(peak_1k < 0.05, "Notch at 1 kHz must strongly attenuate 1 kHz, got {}", peak_1k);
+    assert!(peak_100 > 0.95, "Notch at 1 kHz must pass 100 Hz transparently, got {}", peak_100);
+
+    // 2. Low-Pass slopes (12 / 24 / 48 dB/oct) at 500 Hz tested with 4000 Hz tone
+    let mut peaks_lpf = Vec::new();
+    for &stages in &[1usize, 2, 4] {
+        let mut eq = ParametricEqEffect::new(
+            "LPF Slope Test",
+            vec![ParametricBandConfig {
+                freq: 500.0,
+                gain_db: 0.0,
+                q: 0.7071,
+                filter_type: "lpf".to_string(),
+                stages,
+            }],
+            sample_rate,
+        );
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        for i in 0..n {
+            let val = (2.0 * std::f64::consts::PI * 4000.0 * (i as f64) / sample_rate).sin() as f32;
+            l[i] = val;
+            r[i] = val;
+        }
+        eq.process_block(&mut l, &mut r);
+        peaks_lpf.push(l[1024..].iter().map(|s| s.abs()).fold(0.0f32, f32::max));
+    }
+    assert!(peaks_lpf[0] > peaks_lpf[1], "LPF 12 dB ({}) > 24 dB ({})", peaks_lpf[0], peaks_lpf[1]);
+    assert!(peaks_lpf[1] > peaks_lpf[2], "LPF 24 dB ({}) > 48 dB ({})", peaks_lpf[1], peaks_lpf[2]);
+    assert!(peaks_lpf[2] < 0.005, "LPF 48 dB at 3 octaves above cutoff must be < -46 dB, got {}", peaks_lpf[2]);
+
+    // 3. High-Pass slopes (12 / 24 / 48 dB/oct) at 500 Hz tested with 62.5 Hz tone
+    let mut peaks_hpf = Vec::new();
+    for &stages in &[1usize, 2, 4] {
+        let mut eq = ParametricEqEffect::new(
+            "HPF Slope Test",
+            vec![ParametricBandConfig {
+                freq: 500.0,
+                gain_db: 0.0,
+                q: 0.7071,
+                filter_type: "hpf".to_string(),
+                stages,
+            }],
+            sample_rate,
+        );
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        for i in 0..n {
+            let val = (2.0 * std::f64::consts::PI * 62.5 * (i as f64) / sample_rate).sin() as f32;
+            l[i] = val;
+            r[i] = val;
+        }
+        eq.process_block(&mut l, &mut r);
+        peaks_hpf.push(l[1024..].iter().map(|s| s.abs()).fold(0.0f32, f32::max));
+    }
+    assert!(peaks_hpf[0] > peaks_hpf[1], "HPF 12 dB ({}) > 24 dB ({})", peaks_hpf[0], peaks_hpf[1]);
+    assert!(peaks_hpf[1] > peaks_hpf[2], "HPF 24 dB ({}) > 48 dB ({})", peaks_hpf[1], peaks_hpf[2]);
+    assert!(peaks_hpf[2] < 0.005, "HPF 48 dB at 3 octaves below cutoff must be < -46 dB, got {}", peaks_hpf[2]);
+}

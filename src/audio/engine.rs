@@ -104,12 +104,10 @@ impl AudioEngineController {
 
     pub fn set_volume(&self, volume: f32) {
         self.shared_volume.store(volume.clamp(0.0, 4.0).to_bits(), Ordering::Relaxed);
-        let _ = self.cmd_tx.send(AudioCommand::SetVolume(volume));
     }
 
     pub fn set_muted(&self, muted: bool) {
         self.shared_muted.store(muted, Ordering::Relaxed);
-        let _ = self.cmd_tx.send(AudioCommand::SetMute(muted));
     }
 
     pub fn set_eq_band(&self, index: usize, gain_db: f32) {
@@ -340,6 +338,67 @@ fn run_audio_worker(
     let mut raw_pos = 0;
     let mut raw_len = 0;
 
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+
+    let prefill_ring_buffer = |dec: &mut AudioDecoder,
+                               resampler: &mut StereoResampler,
+                               prod: &mut Producer<f64>,
+                               raw_chunk: &mut [f32; 2048],
+                               raw_pos: &mut usize,
+                               raw_len: &mut usize,
+                               chain_mode: ChainMode,
+                               target_frames: usize,
+                               metrics: &crate::system_telemetry::BufferMetricsAtomic| {
+        let mut generated = 0usize;
+        let mut batch_buf = [0.0f64; 1024];
+        while generated < target_frames && prod.slots() >= 1024 {
+            let chunk_frames = (target_frames - generated).min(512);
+            let mut batch_samples = 0usize;
+            for _ in 0..chunk_frames {
+                let mut fetch_raw = || {
+                    if *raw_pos >= *raw_len {
+                        *raw_pos = 0;
+                        *raw_len = dec.read_stereo_samples(raw_chunk).unwrap_or(0);
+                    }
+                    if *raw_pos < *raw_len {
+                        let l = raw_chunk[*raw_pos] as f64;
+                        let r = raw_chunk[*raw_pos + 1] as f64;
+                        *raw_pos += 2;
+                        Some((l, r))
+                    } else {
+                        None
+                    }
+                };
+                let frame = if chain_mode == ChainMode::BitPerfect && resampler.is_passthrough() {
+                    fetch_raw()
+                } else {
+                    resampler.next_frame_f64(fetch_raw)
+                };
+                match frame {
+                    Some((l, r)) => {
+                        batch_buf[batch_samples] = l;
+                        batch_buf[batch_samples + 1] = r;
+                        batch_samples += 2;
+                        generated += 1;
+                    }
+                    None => break,
+                }
+            }
+            if batch_samples == 0 {
+                break;
+            }
+            let _ = prod.push_partial_slice(&batch_buf[..batch_samples]);
+        }
+        let cap = prod.buffer().capacity() as u32;
+        let used = (cap as usize).saturating_sub(prod.slots()) as u32;
+        metrics.capacity_samples.store(cap, Ordering::Relaxed);
+        metrics.used_samples.store(used, Ordering::Relaxed);
+    };
+
     loop {
         // 1. Receive commands: poll non-blocking if playing, or block with timeout if paused/stopped
         let maybe_cmd = if state == PlaybackState::Playing {
@@ -367,8 +426,9 @@ fn run_audio_worker(
                         next_track_pushed_samples = 0;
                         fade_in_remaining_samples = 0;
                         fade_in_total_samples = 0;
+                        shared_buffer_metrics.underrun_counter.store(0, Ordering::Relaxed);
                         match AudioDecoder::open(&path) {
-                            Ok(dec) => {
+                            Ok(mut dec) => {
                                 let track_sample_rate = dec.sample_rate();
                                 let track_bit_depth = dec.bits_per_sample();
                                 let duration = dec.duration();
@@ -406,10 +466,12 @@ fn run_audio_worker(
                                         Arc::clone(&shared_bit_perfect),
                                         Arc::clone(&shared_muted),
                                         Arc::clone(&is_dsp_active),
+                                        Arc::clone(&shared_buffer_metrics),
                                         event_tx.clone(),
                                         prefer_exclusive,
                                     ) {
                                         Ok((out, prod)) => {
+                                            out.pause();
                                             sync_output_dsp(&out, desired_rate, last_bypass, last_limiter, &last_graph, &last_eq_bands);
                                             output = Some(out);
                                             producer = Some(prod);
@@ -435,6 +497,7 @@ fn run_audio_worker(
                                         }
                                     }
                                 } else if let Some(out) = &output {
+                                    out.pause();
                                     // Flush ring buffer without stream recreation: zero clicks, keeps exclusive mode lock
                                     if !out.flush() {
                                         let _ = event_tx.send(AudioEvent::Error(
@@ -444,7 +507,6 @@ fn run_audio_worker(
                                 }
 
                                 if let Some(out) = &output {
-                                    out.resume();
                                     let device_rate = out.sample_rate();
                                     // Always sync resampler: from track rate to actual device consumption rate
                                     resampler.reset(track_sample_rate, device_rate);
@@ -452,6 +514,21 @@ fn run_audio_worker(
                                     dsp.set_eq_bypass(last_bypass);
                                     dsp.set_limiter_enabled(last_limiter);
                                     sync_output_dsp(out, device_rate, last_bypass, last_limiter, &last_graph, &last_eq_bands);
+
+                                    if let Some(prod) = &mut producer {
+                                        prefill_ring_buffer(
+                                            &mut dec,
+                                            &mut resampler,
+                                            prod,
+                                            &mut raw_chunk,
+                                            &mut raw_pos,
+                                            &mut raw_len,
+                                            chain_mode,
+                                            8192,
+                                            &shared_buffer_metrics,
+                                        );
+                                    }
+                                    out.resume();
 
                                     let report = create_signal_path_report(out, track_sample_rate, track_bit_depth, chain_mode, prefer_exclusive);
                                     shared_bit_perfect.store(report.actual_mode == ChainMode::BitPerfect, Ordering::Relaxed);
@@ -631,6 +708,9 @@ fn run_audio_worker(
                                     shared_buffer_metrics.used_samples.store(0, Ordering::Relaxed);
 
                                     if let Some(out) = &output {
+                                        if state == PlaybackState::Playing {
+                                            out.pause();
+                                        }
                                         if !out.flush() {
                                             let _ = event_tx.send(AudioEvent::Error(
                                                 "Timeout flush audio saat seek (50ms): audio callback tidak merespons ACK".to_string(),
@@ -639,6 +719,22 @@ fn run_audio_worker(
                                         let sr = out.sample_rate();
                                         resampler.reset(dec.sample_rate(), sr);
                                         dsp.reset_states();
+                                        if state == PlaybackState::Playing {
+                                            if let Some(prod) = &mut producer {
+                                                prefill_ring_buffer(
+                                                    dec,
+                                                    &mut resampler,
+                                                    prod,
+                                                    &mut raw_chunk,
+                                                    &mut raw_pos,
+                                                    &mut raw_len,
+                                                    chain_mode,
+                                                    4096,
+                                                    &shared_buffer_metrics,
+                                                );
+                                            }
+                                            out.resume();
+                                        }
                                     }
 
                                     shared_position_ms.store((actual_pos * 1000.0) as u32, Ordering::Relaxed);
@@ -690,7 +786,7 @@ fn run_audio_worker(
                     }
                     AudioCommand::SetOutputDevice(dev) => {
                         selected_device = dev;
-                        if let (Some(dec), Some(_)) = (&decoder, &output) {
+                        if let (Some(dec), Some(_)) = (&mut decoder, &output) {
                             let track_sample_rate = dec.sample_rate();
                             let track_bit_depth = dec.bits_per_sample();
                             let desired_rate = desired_device_rate(chain_mode, track_sample_rate);
@@ -711,19 +807,33 @@ fn run_audio_worker(
                                 Arc::clone(&shared_bit_perfect),
                                 Arc::clone(&shared_muted),
                                 Arc::clone(&is_dsp_active),
+                                Arc::clone(&shared_buffer_metrics),
                                 event_tx.clone(),
                                 prefer_exclusive,
                             ) {
-                                Ok((new_out, new_prod)) => {
-                                    if state == PlaybackState::Playing {
-                                        new_out.resume();
-                                    }
+                                Ok((new_out, mut new_prod)) => {
+                                    new_out.pause();
                                     let device_rate = new_out.sample_rate();
                                     resampler.reset(track_sample_rate, device_rate);
                                     dsp.set_sample_rate(device_rate as f32);
                                     dsp.set_eq_bypass(last_bypass);
                                     dsp.set_limiter_enabled(last_limiter);
                                     sync_output_dsp(&new_out, device_rate, last_bypass, last_limiter, &last_graph, &last_eq_bands);
+
+                                    if state == PlaybackState::Playing {
+                                        prefill_ring_buffer(
+                                            dec,
+                                            &mut resampler,
+                                            &mut new_prod,
+                                            &mut raw_chunk,
+                                            &mut raw_pos,
+                                            &mut raw_len,
+                                            chain_mode,
+                                            8192,
+                                            &shared_buffer_metrics,
+                                        );
+                                        new_out.resume();
+                                    }
 
                                     let report = create_signal_path_report(&new_out, track_sample_rate, track_bit_depth, chain_mode, prefer_exclusive);
                                     shared_bit_perfect.store(report.actual_mode == ChainMode::BitPerfect, Ordering::Relaxed);
@@ -750,7 +860,7 @@ fn run_audio_worker(
                     AudioCommand::SetPreferExclusive(prefer) => {
                         if prefer_exclusive != prefer {
                             prefer_exclusive = prefer;
-                            if let Some(dec) = &decoder {
+                            if let Some(dec) = &mut decoder {
                                 let track_sample_rate = dec.sample_rate();
                                 let track_bit_depth = dec.bits_per_sample();
                                 let desired_rate = desired_device_rate(chain_mode, track_sample_rate);
@@ -776,16 +886,30 @@ fn run_audio_worker(
                                         Arc::clone(&shared_bit_perfect),
                                         Arc::clone(&shared_muted),
                                         Arc::clone(&is_dsp_active),
+                                        Arc::clone(&shared_buffer_metrics),
                                         event_tx.clone(),
                                         prefer_exclusive,
                                     ) {
-                                        Ok((new_out, new_prod)) => {
-                                            if state == PlaybackState::Playing {
-                                                new_out.resume();
-                                            }
+                                        Ok((new_out, mut new_prod)) => {
+                                            new_out.pause();
                                             let device_rate = new_out.sample_rate();
                                             resampler.reset(track_sample_rate, device_rate);
-                                            sync_output_dsp(&new_out, desired_rate, last_bypass, last_limiter, &last_graph, &last_eq_bands);
+                                            sync_output_dsp(&new_out, device_rate, last_bypass, last_limiter, &last_graph, &last_eq_bands);
+
+                                            if state == PlaybackState::Playing {
+                                                prefill_ring_buffer(
+                                                    dec,
+                                                    &mut resampler,
+                                                    &mut new_prod,
+                                                    &mut raw_chunk,
+                                                    &mut raw_pos,
+                                                    &mut raw_len,
+                                                    chain_mode,
+                                                    8192,
+                                                    &shared_buffer_metrics,
+                                                );
+                                                new_out.resume();
+                                            }
 
                                             let report = create_signal_path_report(&new_out, track_sample_rate, track_bit_depth, chain_mode, prefer_exclusive);
                                             let _ = event_tx.send(AudioEvent::SignalPath(report));
@@ -811,7 +935,7 @@ fn run_audio_worker(
                         let dsp_active = mode == ChainMode::DspActive;
                         is_dsp_active.store(dsp_active, Ordering::Relaxed);
 
-                        if let Some(dec) = &decoder {
+                        if let Some(dec) = &mut decoder {
                             let track_sample_rate = dec.sample_rate();
                             let track_bit_depth = dec.bits_per_sample();
                             let desired_rate = desired_device_rate(chain_mode, track_sample_rate);
@@ -843,13 +967,12 @@ fn run_audio_worker(
                                     Arc::clone(&shared_bit_perfect),
                                     Arc::clone(&shared_muted),
                                     Arc::clone(&is_dsp_active),
+                                    Arc::clone(&shared_buffer_metrics),
                                     event_tx.clone(),
                                     prefer_exclusive,
                                 ) {
                                     Ok((new_out, new_prod)) => {
-                                        if state == PlaybackState::Playing {
-                                            new_out.resume();
-                                        }
+                                        new_out.pause();
                                         sync_output_dsp(&new_out, desired_rate, last_bypass, last_limiter, &last_graph, &last_eq_bands);
                                         output = Some(new_out);
                                         producer = Some(new_prod);
@@ -865,6 +988,7 @@ fn run_audio_worker(
                                     }
                                 }
                             } else if let Some(out) = &output {
+                                out.pause();
                                 if !out.flush() {
                                     let _ = event_tx.send(AudioEvent::Error(
                                         "Timeout flush audio: audio callback tidak merespons ACK".to_string(),
@@ -879,6 +1003,23 @@ fn run_audio_worker(
                                 dsp.set_eq_bypass(last_bypass);
                                 dsp.set_limiter_enabled(last_limiter);
                                 sync_output_dsp(out, device_rate, last_bypass, last_limiter, &last_graph, &last_eq_bands);
+
+                                if state == PlaybackState::Playing {
+                                    if let Some(prod) = &mut producer {
+                                        prefill_ring_buffer(
+                                            dec,
+                                            &mut resampler,
+                                            prod,
+                                            &mut raw_chunk,
+                                            &mut raw_pos,
+                                            &mut raw_len,
+                                            chain_mode,
+                                            8192,
+                                            &shared_buffer_metrics,
+                                        );
+                                    }
+                                    out.resume();
+                                }
 
                                 let report = create_signal_path_report(out, track_sample_rate, track_bit_depth, chain_mode, prefer_exclusive);
                                 shared_bit_perfect.store(report.actual_mode == ChainMode::BitPerfect, Ordering::Relaxed);
@@ -1199,15 +1340,30 @@ fn run_audio_worker(
                                         Arc::clone(&shared_bit_perfect),
                                         Arc::clone(&shared_muted),
                                         Arc::clone(&is_dsp_active),
+                                        Arc::clone(&shared_buffer_metrics),
                                         event_tx.clone(),
                                         prefer_exclusive,
                                     ) {
-                                        Ok((new_out, new_prod)) => {
-                                            sync_output_dsp(&new_out, desired_rate, last_bypass, last_limiter, &last_graph, &last_eq_bands);
-                                            new_out.resume();
+                                        Ok((new_out, mut new_prod)) => {
+                                            new_out.pause();
                                             let dev_sr = new_out.sample_rate();
                                             resampler.reset(next_sr, dev_sr);
                                             dsp.set_sample_rate(dev_sr as f32);
+                                            sync_output_dsp(&new_out, dev_sr, last_bypass, last_limiter, &last_graph, &last_eq_bands);
+                                            if let Some(ref mut active_dec) = decoder {
+                                                prefill_ring_buffer(
+                                                    active_dec,
+                                                    &mut resampler,
+                                                    &mut new_prod,
+                                                    &mut raw_chunk,
+                                                    &mut raw_pos,
+                                                    &mut raw_len,
+                                                    chain_mode,
+                                                    8192,
+                                                    &shared_buffer_metrics,
+                                                );
+                                            }
+                                            new_out.resume();
                                             let report = create_signal_path_report(&new_out, next_sr, next_bd, chain_mode, prefer_exclusive);
                                             shared_bit_perfect.store(report.actual_mode == ChainMode::BitPerfect, Ordering::Relaxed);
                                             is_dsp_active.store(report.is_dsp_active, Ordering::Relaxed);

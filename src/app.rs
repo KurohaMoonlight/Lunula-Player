@@ -147,6 +147,9 @@ pub struct LunulaApp {
     // Library scanning state
     pub scan_rx: Option<std::sync::mpsc::Receiver<ScanMsg>>,
     pub idle_trim_timer: f32,
+    pub was_minimized: bool,
+    pub last_dispatched_muted: Option<bool>,
+    pub last_dispatched_volume: Option<f32>,
     pub is_scanning: bool,
     pub system_telemetry: crate::system_telemetry::SystemTelemetrySampler,
     pub scan_status: String,
@@ -527,6 +530,9 @@ impl LunulaApp {
             playlist_creator_selected_tracks: std::collections::HashSet::new(),
             playlist_creator_search: String::new(),
             idle_trim_timer: 5.0, // 5 detik setelah buka aplikasi, bersihkan memori startup
+            was_minimized: false,
+            last_dispatched_muted: None,
+            last_dispatched_volume: None,
             scan_rx: None,
             is_scanning: false,
             scan_status: String::new(),
@@ -2367,18 +2373,25 @@ impl LunulaApp {
                         };
 
                         if let Some(bands) = bands_opt {
-                            let configs: Vec<crate::audio::ParametricBandConfig> = bands.iter().map(|b| {
+                            let configs: Vec<crate::audio::ParametricBandConfig> = bands.iter().filter(|b| b.enabled).map(|b| {
                                 let f_type = match b.filter_type {
                                     crate::models::FilterType::LowShelf => "low_shelf",
                                     crate::models::FilterType::HighShelf => "high_shelf",
                                     crate::models::FilterType::HighPass => "hpf",
-                                    _ => "peak",
+                                    crate::models::FilterType::LowPass => "lpf",
+                                    crate::models::FilterType::Notch => "notch",
+                                    crate::models::FilterType::Peaking => "peak",
                                 }.to_string();
+                                let stages = match b.filter_type {
+                                    crate::models::FilterType::HighPass | crate::models::FilterType::LowPass => b.slope.biquad_count(),
+                                    _ => 1,
+                                };
                                 crate::audio::ParametricBandConfig {
                                     freq: b.freq as f64,
-                                    gain_db: if b.enabled { b.gain_db as f64 } else { 0.0 },
+                                    gain_db: b.gain_db as f64,
                                     q: b.q as f64,
                                     filter_type: f_type,
+                                    stages,
                                 }
                             }).collect();
                             Box::new(crate::audio::ParametricEqEffect::new(name, configs, sample_rate))
@@ -2649,14 +2662,15 @@ impl eframe::App for LunulaApp {
         let ctx = ui.ctx().clone();
         self.system_telemetry.sample();
         let is_minimized = ui.input(|i| i.viewport().minimized.unwrap_or(false));
-        if is_minimized {
+        if is_minimized && !self.was_minimized && !self.is_playing {
             crate::system_telemetry::trim_process_working_set();
-        } else if self.idle_trim_timer > 0.0 {
+        } else if !is_minimized && self.idle_trim_timer > 0.0 {
             self.idle_trim_timer -= ui.input(|i| i.stable_dt);
-            if self.idle_trim_timer <= 0.0 {
+            if self.idle_trim_timer <= 0.0 && !self.is_playing {
                 crate::system_telemetry::trim_process_working_set();
             }
         }
+        self.was_minimized = is_minimized;
 
         // Drain loaded covers from background thread into egui texture cache (bounded to 32 entries)
         while let Ok(result) = self.cover_res_rx.try_recv() {
@@ -2901,17 +2915,23 @@ impl eframe::App for LunulaApp {
         // Audio Engine volume interlock: silence hardware output when signal chain is severed
         if let Some(ref engine) = self.audio_engine {
             let should_mute = self.is_muted || !is_chain_ok;
-            engine.set_muted(should_mute);
             let eff_vol = if should_mute {
                 0.0
             } else {
                 self.current_effective_volume()
             };
-            engine.set_volume(eff_vol);
+            if self.last_dispatched_muted != Some(should_mute) {
+                engine.set_muted(should_mute);
+                self.last_dispatched_muted = Some(should_mute);
+            }
+            if self.last_dispatched_volume.map_or(true, |v| (v - eff_vol).abs() > 1e-5) {
+                engine.set_volume(eff_vol);
+                self.last_dispatched_volume = Some(eff_vol);
+            }
         }
 
-        // Live Real-Time 48-Band FFT Analysis from speaker audio stream
-        let is_audio_active = self.is_playing && !self.is_muted && self.volume > 0.001 && is_chain_ok;
+        // Live Real-Time 48-Band FFT Analysis from speaker audio stream (skip heavy DSP/FFT UI work when minimized)
+        let is_audio_active = !is_minimized && self.is_playing && !self.is_muted && self.volume > 0.001 && is_chain_ok;
         if is_audio_active {
             if let Some(ref engine) = self.audio_engine {
                 engine.get_visualizer_stereo_samples(&mut self.live_stereo_l, &mut self.live_stereo_r);
@@ -3120,7 +3140,11 @@ impl eframe::App for LunulaApp {
         }
 
         if self.is_playing || self.spectrum_bars.iter().any(|&v| v > 0.005) || !is_chain_ok {
-            ctx.request_repaint();
+            if is_minimized {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            } else {
+                ctx.request_repaint();
+            }
             self.visualizer_anim_phase += 0.025;
 
             // Only advance playback time when the signal chain is healthy and complete

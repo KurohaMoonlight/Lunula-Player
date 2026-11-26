@@ -26,6 +26,7 @@ impl AudioOutput {
         bit_perfect: Arc<AtomicBool>,
         shared_muted: Arc<AtomicBool>,
         is_dsp_active: Arc<AtomicBool>,
+        buffer_metrics: Arc<crate::system_telemetry::BufferMetricsAtomic>,
         event_tx: crossbeam_channel::Sender<crate::audio::types::AudioEvent>,
         prefer_exclusive: bool,
     ) -> Result<(Self, Producer<f64>), Box<dyn std::error::Error + Send + Sync>> {
@@ -42,6 +43,7 @@ impl AudioOutput {
                 Arc::clone(&visualizer),
                 Arc::clone(&bit_perfect),
                 Arc::clone(&shared_muted),
+                Arc::clone(&buffer_metrics),
                 event_tx.clone(),
             ) {
                 return Ok((
@@ -64,6 +66,7 @@ impl AudioOutput {
             shared_muted,
             preferred_bit_depth,
             is_dsp_active,
+            buffer_metrics,
             Some(event_tx),
         )?;
 
