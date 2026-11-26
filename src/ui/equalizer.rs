@@ -236,6 +236,12 @@ fn filter_color(filter_type: FilterType) -> Color32 {
 }
 
 impl LunulaApp {
+    pub fn active_eq_sample_rate(&self) -> f64 {
+        self.signal_path_report.as_ref().map_or(44100.0, |r| {
+            if r.device_rate >= 8000 { r.device_rate as f64 } else { 44100.0 }
+        })
+    }
+
     pub fn is_equalizer_in_active_chain(&self) -> bool {
         if self.chain_mode == ChainMode::BitPerfect {
             return false;
@@ -249,7 +255,8 @@ impl LunulaApp {
 
     pub fn sync_parametric_to_legacy_eq(&mut self) {
         let legacy_freqs = [31.0, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
-        let max_boost = calculate_combined_peak_boost(&self.active_eq.bands, 44100.0);
+        let sample_rate = self.active_eq_sample_rate();
+        let max_boost = calculate_combined_peak_boost(&self.active_eq.bands, sample_rate);
         let preamp = if self.active_eq.preamp_mode == PreampMode::Auto {
             if max_boost > 0.0 { -max_boost } else { 0.0 }
         } else {
@@ -260,7 +267,7 @@ impl LunulaApp {
             let total_db = compute_total_curve_db(
                 &self.active_eq.bands,
                 f,
-                44100.0,
+                sample_rate,
                 preamp as f64,
                 self.eq_bypass,
             );
@@ -363,7 +370,8 @@ impl LunulaApp {
 
                 let max_bar_h = rect.height() - 20.0;
 
-                let max_boost = calculate_combined_peak_boost(&self.active_eq.bands, 44100.0);
+                let sample_rate = self.active_eq_sample_rate();
+                let max_boost = calculate_combined_peak_boost(&self.active_eq.bands, sample_rate);
                 let preamp = if self.active_eq.preamp_mode == PreampMode::Auto {
                     if max_boost > 0.0 { -max_boost } else { 0.0 }
                 } else {
@@ -378,7 +386,7 @@ impl LunulaApp {
                     let response_db = if self.eq_bypass {
                         0.0
                     } else {
-                        compute_total_curve_db(&self.active_eq.bands, freq as f64, 44100.0, preamp as f64, false) as f32
+                        compute_total_curve_db(&self.active_eq.bands, freq as f64, sample_rate, preamp as f64, false) as f32
                     };
                     let eq_factor = 10.0_f32.powf((response_db / 20.0).clamp(-2.0, 1.5));
 
@@ -955,7 +963,8 @@ impl LunulaApp {
         }
 
         // 3. Calculate Combined Peak Boost & Preamp Level
-        let max_boost = calculate_combined_peak_boost(&preset.bands, 44100.0);
+        let sample_rate = self.active_eq_sample_rate();
+        let max_boost = calculate_combined_peak_boost(&preset.bands, sample_rate);
         let effective_preamp = if preset.preamp_mode == PreampMode::Auto {
             if max_boost > 0.0 { -max_boost } else { 0.0 }
         } else {
@@ -978,7 +987,7 @@ impl LunulaApp {
                     let response_db = if self.eq_bypass {
                         0.0
                     } else {
-                        compute_total_curve_db(&preset.bands, freq as f64, 44100.0, effective_preamp as f64, false) as f32
+                        compute_total_curve_db(&preset.bands, freq as f64, sample_rate, effective_preamp as f64, false) as f32
                     };
                     let eq_factor = 10.0_f32.powf((response_db / 20.0).clamp(-2.0, 1.5));
                     let post_fft = (fft_val * eq_factor).clamp(0.0, 1.5);
@@ -1025,6 +1034,7 @@ impl LunulaApp {
             b.enabled.hash(&mut hasher);
         }
         ((effective_preamp * 100.0) as i32).hash(&mut hasher);
+        (sample_rate as u32).hash(&mut hasher);
         self.eq_bypass.hash(&mut hasher);
         (rect.min.x as i32).hash(&mut hasher);
         (rect.min.y as i32).hash(&mut hasher);
@@ -1048,7 +1058,6 @@ impl LunulaApp {
         let curve_points: Vec<Pos2> = if let Some(pts) = cached_points {
             pts
         } else {
-            let sample_rate = 44100.0_f64;
             let points_count = 280;
             let mut pts = Vec::with_capacity(points_count);
             for i in 0..points_count {
@@ -1240,7 +1249,8 @@ impl LunulaApp {
         preset: &mut ParametricEqPreset,
         is_dirty: &mut bool,
     ) {
-        let max_boost = calculate_combined_peak_boost(&preset.bands, 44100.0);
+        let sample_rate = self.active_eq_sample_rate();
+        let max_boost = calculate_combined_peak_boost(&preset.bands, sample_rate);
         let required_attenuation = if max_boost > 0.005 { -max_boost } else { 0.0 };
 
         ui.horizontal(|ui| {
@@ -1592,7 +1602,8 @@ impl LunulaApp {
                         let vol = if self.is_muted { 0.0 } else { self.volume.clamp(0.0, 1.2) };
                         let in_peak_db = if vol > 0.001 { -18.0 + vol * 8.0 } else { -60.0 };
 
-                        let max_boost = calculate_combined_peak_boost(&preset.bands, 44100.0);
+                        let sample_rate = self.active_eq_sample_rate();
+                        let max_boost = calculate_combined_peak_boost(&preset.bands, sample_rate);
                         let is_flat_or_bypassed = self.eq_bypass || (max_boost < 0.01 && preset.manual_preamp_db.abs() < 0.01);
 
                         // On flat EQ, In Peak == Out Peak consistently!

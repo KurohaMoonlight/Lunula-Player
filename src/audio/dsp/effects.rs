@@ -1603,18 +1603,45 @@ pub struct ParametricEqEffect {
     coeffs: Vec<BiquadCoeffs>,
     state_l: Vec<BiquadState>,
     state_r: Vec<BiquadState>,
+    preamp_mode: crate::models::PreampMode,
+    manual_preamp_db: f64,
+    combined_peak_boost_db: f64,
     auto_preamp: f64,
 }
 
 impl ParametricEqEffect {
     pub fn new(name: &str, bands: Vec<ParametricBandConfig>, sample_rate: f64) -> Self {
+        Self::with_preamp(
+            name,
+            bands,
+            sample_rate,
+            crate::models::PreampMode::Auto,
+            0.0,
+        )
+    }
+
+    pub fn with_preamp(
+        name: &str,
+        bands: Vec<ParametricBandConfig>,
+        sample_rate: f64,
+        preamp_mode: crate::models::PreampMode,
+        manual_preamp_db: f64,
+    ) -> Self {
+        let safe_manual = if manual_preamp_db.is_finite() {
+            manual_preamp_db.clamp(-24.0, 12.0)
+        } else {
+            0.0
+        };
         let mut effect = Self {
             name: name.to_string(),
-            sample_rate: sample_rate.max(8000.0),
+            sample_rate: if sample_rate.is_finite() { sample_rate.max(8000.0) } else { 44100.0 },
             bands,
             coeffs: Vec::new(),
             state_l: Vec::new(),
             state_r: Vec::new(),
+            preamp_mode,
+            manual_preamp_db: safe_manual,
+            combined_peak_boost_db: 0.0,
             auto_preamp: 1.0,
         };
         effect.recompute();
@@ -1624,6 +1651,8 @@ impl ParametricEqEffect {
     pub fn from_preset(name: &str, sample_rate: f64) -> Self {
         let presets = crate::models::ParametricEqPreset::default_presets();
         if let Some(preset) = presets.into_iter().find(|p| p.name == name) {
+            let preamp_mode = preset.preamp_mode;
+            let manual_preamp_db = preset.manual_preamp_db as f64;
             let configs: Vec<ParametricBandConfig> = preset.bands.into_iter().filter(|b| b.enabled).map(|b| {
                 let f_type = match b.filter_type {
                     crate::models::FilterType::LowShelf => "low_shelf",
@@ -1645,7 +1674,7 @@ impl ParametricEqEffect {
                     stages,
                 }
             }).collect();
-            Self::new(name, configs, sample_rate)
+            Self::with_preamp(name, configs, sample_rate, preamp_mode, manual_preamp_db)
         } else {
             let bands = match name {
                 "Vocal Clarity" => vec![
@@ -1677,13 +1706,6 @@ impl ParametricEqEffect {
     }
 
     fn recompute(&mut self) {
-        let max_boost = self.bands.iter().map(|b| b.gain_db).fold(0.0f64, f64::max);
-        self.auto_preamp = if max_boost > 0.0 {
-            10.0_f64.powf(-max_boost / 20.0)
-        } else {
-            1.0
-        };
-
         let mut coeffs = Vec::new();
         for b in &self.bands {
             let c = match b.filter_type.as_str() {
@@ -1703,6 +1725,41 @@ impl ParametricEqEffect {
             }
         }
         self.coeffs = coeffs;
+
+        let mut max_boost = 0.0_f64;
+        for i in 0..=96 {
+            let t = i as f64 / 96.0;
+            let freq = 20.0 * (1000.0_f64).powf(t);
+            if freq >= self.sample_rate * 0.499 {
+                continue;
+            }
+            let mut total_db = 0.0_f64;
+            for c in &self.coeffs {
+                total_db += c.magnitude_db(freq, self.sample_rate);
+            }
+            if total_db.is_finite() && total_db > max_boost {
+                max_boost = total_db;
+            }
+        }
+        self.combined_peak_boost_db = max_boost;
+
+        self.auto_preamp = match self.preamp_mode {
+            crate::models::PreampMode::Manual => {
+                let db = if self.manual_preamp_db.is_finite() {
+                    self.manual_preamp_db.clamp(-24.0, 12.0)
+                } else {
+                    0.0
+                };
+                10.0_f64.powf(db / 20.0)
+            }
+            crate::models::PreampMode::Auto => {
+                if max_boost > 0.0 {
+                    10.0_f64.powf(-max_boost / 20.0)
+                } else {
+                    1.0
+                }
+            }
+        };
 
         self.state_l = vec![BiquadState::default(); self.coeffs.len()];
         self.state_r = vec![BiquadState::default(); self.coeffs.len()];
@@ -1747,10 +1804,7 @@ impl Effect for ParametricEqEffect {
     }
 
     fn static_transfer(&self, input: AmplitudeInterval) -> AmplitudeInterval {
-        let max_boost_db = self.bands.iter()
-            .map(|b| b.gain_db)
-            .fold(0.0f64, f64::max) as f32;
-        let lin_gain = 10.0f32.powf(max_boost_db / 20.0);
+        let lin_gain = 10.0f32.powf((self.combined_peak_boost_db as f32) / 20.0);
         let eff_gain = lin_gain * (self.auto_preamp as f32);
         input.scale(eff_gain.max(1.0))
     }

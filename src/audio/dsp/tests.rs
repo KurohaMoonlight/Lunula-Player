@@ -1342,3 +1342,71 @@ fn test_parametric_eq_lpf_notch_and_slopes() {
     assert!(peaks_hpf[1] > peaks_hpf[2], "HPF 24 dB ({}) > 48 dB ({})", peaks_hpf[1], peaks_hpf[2]);
     assert!(peaks_hpf[2] < 0.005, "HPF 48 dB at 3 octaves below cutoff must be < -46 dB, got {}", peaks_hpf[2]);
 }
+
+#[test]
+fn test_parametric_eq_preamp_manual_and_auto_combined_peak() {
+    let sample_rate = 48000.0;
+    let n = 1024;
+
+    // 1. Manual Preamp (-12.0 dB) with flat 0 dB band attenuates signal by ~0.2512x
+    let mut eq_manual_cut = ParametricEqEffect::with_preamp(
+        "Manual Cut",
+        vec![ParametricBandConfig {
+            freq: 1000.0,
+            gain_db: 0.0,
+            q: 1.414,
+            filter_type: "peak".to_string(),
+            stages: 1,
+        }],
+        sample_rate,
+        crate::models::PreampMode::Manual,
+        -12.0,
+    );
+    let mut l_cut = vec![0.8f32; n];
+    let mut r_cut = vec![0.8f32; n];
+    eq_manual_cut.process_block(&mut l_cut, &mut r_cut);
+    let expected_cut = 0.8_f32 * 10.0_f32.powf(-12.0 / 20.0);
+    assert!((l_cut[512] - expected_cut).abs() < 1e-4, "Expected {}, got {}", expected_cut, l_cut[512]);
+
+    // 2. Manual Preamp (+6.0 dB) boosts signal by ~1.995x
+    let mut eq_manual_boost = ParametricEqEffect::with_preamp(
+        "Manual Boost",
+        vec![ParametricBandConfig {
+            freq: 1000.0,
+            gain_db: 0.0,
+            q: 1.414,
+            filter_type: "peak".to_string(),
+            stages: 1,
+        }],
+        sample_rate,
+        crate::models::PreampMode::Manual,
+        6.0,
+    );
+    let mut l_boost = vec![0.25f32; n];
+    let mut r_boost = vec![0.25f32; n];
+    eq_manual_boost.process_block(&mut l_boost, &mut r_boost);
+    let expected_boost = 0.25_f32 * 10.0_f32.powf(6.0 / 20.0);
+    assert!((l_boost[512] - expected_boost).abs() < 1e-4, "Expected {}, got {}", expected_boost, l_boost[512]);
+
+    // 3. Auto Preamp with two overlapping +6 dB bands at 800 Hz & 1200 Hz prevents clipping at 1000 Hz
+    let mut eq_auto = ParametricEqEffect::with_preamp(
+        "Auto Combined",
+        vec![
+            ParametricBandConfig { freq: 800.0, gain_db: 6.0, q: 1.414, filter_type: "peak".to_string(), stages: 1 },
+            ParametricBandConfig { freq: 1200.0, gain_db: 6.0, q: 1.414, filter_type: "peak".to_string(), stages: 1 },
+        ],
+        sample_rate,
+        crate::models::PreampMode::Auto,
+        0.0,
+    );
+    let mut l_sine = vec![0.0f32; 4096];
+    let mut r_sine = vec![0.0f32; 4096];
+    for i in 0..4096 {
+        let val = (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / sample_rate).sin() as f32;
+        l_sine[i] = val;
+        r_sine[i] = val;
+    }
+    eq_auto.process_block(&mut l_sine, &mut r_sine);
+    let steady_peak = l_sine[2048..].iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(steady_peak <= 1.001, "Auto combined peak compensation must prevent clipping, got {}", steady_peak);
+}

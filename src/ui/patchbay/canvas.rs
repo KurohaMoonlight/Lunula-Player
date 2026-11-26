@@ -4333,10 +4333,10 @@ impl LunulaApp {
                                 .collect();
 
                             if !flowing_fx.is_empty() {
-                                let fx_summary = if flowing_fx.len() <= 3 {
+                                let fx_summary = if flowing_fx.len() <= 2 {
                                     flowing_fx.join(" • ")
                                 } else {
-                                    format!("{} Modul ({})", flowing_fx.len(), flowing_fx[..2].join(" • ") + " • ...")
+                                    format!("{} Modul Aktif", flowing_fx.len())
                                 };
                                 if !static_report.is_chain_safe {
                                     let context_suffix = match (&static_report.context_track_title, static_report.context_peak_dbfs) {
@@ -4434,8 +4434,8 @@ impl LunulaApp {
         // Apply 2D TSTransform on all canvas world layer shapes (nodes, cables, satellites, particles)
         ui.ctx().transform_layer_shapes(canvas_layer_id, ts);
 
-        // Dedicated Foreground HUD Painter (drawn on Order::Foreground so HUD is ALWAYS on top of nodes)
-        let hud_layer_id = egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("patchbay_canvas_hud"));
+        // Dedicated HUD Painter on Order::Middle (drawn after canvas_layer_id so HUD is above nodes, but below Order::Foreground popups)
+        let hud_layer_id = egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("patchbay_canvas_hud"));
         let mut hud_painter = ui.ctx().layer_painter(hud_layer_id);
         hud_painter.set_clip_rect(if has_visible_clip { visible_clip } else { Rect::NOTHING });
 
@@ -4488,24 +4488,73 @@ impl LunulaApp {
         hud_painter.rect_stroke(banner_rect, 13.0, pill_stroke, egui::StrokeKind::Outside);
 
         let show_fix_button = !static_report.is_chain_safe && !static_report.culprit_nodes.is_empty();
-        let text_align_pos = if show_fix_button {
-            Pos2::new(banner_rect.min.x + 16.0, banner_rect.center().y)
+        let right_pad = if show_fix_button && !is_canvas_blocked { 138.0 } else { 12.0 };
+        let text_area = Rect::from_min_max(
+            Pos2::new(banner_rect.min.x + 12.0, banner_rect.min.y + 2.0),
+            Pos2::new((banner_rect.max.x - right_pad).max(banner_rect.min.x + 24.0), banner_rect.max.y - 2.0),
+        );
+
+        let font_id = egui::FontId::proportional(11.5);
+        let raw_text = format!("{} {}", status_icon, status_msg);
+        let max_text_w = text_area.width().max(20.0);
+
+        let full_galley = hud_painter.layout_no_wrap(raw_text.clone(), font_id.clone(), text_col);
+        let (display_text, was_truncated) = if full_galley.size().x <= max_text_w {
+            (raw_text.clone(), false)
         } else {
-            banner_rect.center()
-        };
-        let text_align = if show_fix_button {
-            egui::Align2::LEFT_CENTER
-        } else {
-            egui::Align2::CENTER_CENTER
+            let chars: Vec<char> = raw_text.chars().collect();
+            let mut lo = 0usize;
+            let mut hi = chars.len();
+            let mut best = "...".to_string();
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                let mut cand: String = chars[..mid].iter().collect();
+                cand.push_str("...");
+                let g = hud_painter.layout_no_wrap(cand.clone(), font_id.clone(), text_col);
+                if g.size().x <= max_text_w {
+                    best = cand;
+                    lo = mid + 1;
+                } else if mid == 0 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            (best, true)
         };
 
-        hud_painter.text(
+        let (text_align_pos, text_align) = if show_fix_button || was_truncated {
+            (Pos2::new(text_area.min.x, text_area.center().y), egui::Align2::LEFT_CENTER)
+        } else {
+            (text_area.center(), egui::Align2::CENTER_CENTER)
+        };
+
+        let text_clip = text_area.intersect(hud_painter.clip_rect());
+        let text_painter = hud_painter.with_clip_rect(text_clip);
+        text_painter.text(
             text_align_pos,
             text_align,
-            format!("{} {}", status_icon, status_msg),
-            egui::FontId::proportional(12.0),
+            display_text,
+            font_id,
             text_col,
         );
+
+        if !is_canvas_blocked {
+            let flowing_fx_names: Vec<&str> = self.nodes.iter()
+                .filter(|n| n.node_type.is_dsp_or_effect() && chain_eval.flowing_nodes.contains(&n.id))
+                .map(|n| n.title.as_str())
+                .collect();
+            if was_truncated || flowing_fx_names.len() > 2 {
+                let banner_resp = ui.interact(banner_rect, ui.scope_id().with("patchbay_status_banner"), egui::Sense::hover());
+                if banner_resp.hovered() {
+                    let mut tip = raw_text;
+                    if flowing_fx_names.len() > 2 {
+                        tip.push_str(&format!("\n\nModul Aktif ({}):\n• {}", flowing_fx_names.len(), flowing_fx_names.join("\n• ")));
+                    }
+                    banner_resp.show_tooltip_text(tip);
+                }
+            }
+        }
 
         if show_fix_button && !is_canvas_blocked {
             let fix_btn_w = 126.0;

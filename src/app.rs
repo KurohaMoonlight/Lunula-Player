@@ -2303,7 +2303,9 @@ impl LunulaApp {
         }
 
         // Build concrete effects chain in topological sequence
-        let sample_rate = self.signal_path_report.as_ref().map_or(44100.0, |r| r.device_rate as f64);
+        let sample_rate = self.signal_path_report.as_ref().map_or(44100.0, |r| {
+            if r.device_rate >= 8000 { r.device_rate as f64 } else { 44100.0 }
+        });
         let mut effects: Vec<Box<dyn Effect>> = Vec::new();
         let mut nodes: Vec<crate::audio::GraphNode> = Vec::new();
         let mut topological_order: Vec<u32> = Vec::new();
@@ -2378,14 +2380,14 @@ impl LunulaApp {
                         Box::new(SplitterEffect)
                     }
                     NodeType::SavedEqPreset(name) => {
-                        let bands_opt = if &self.active_eq.name == name {
-                            Some(&self.active_eq.bands)
+                        let preset_opt = if &self.active_eq.name == name {
+                            Some(&self.active_eq)
                         } else {
-                            self.eq_presets.iter().find(|p| &p.name == name).map(|p| &p.bands)
+                            self.eq_presets.iter().find(|p| &p.name == name)
                         };
 
-                        if let Some(bands) = bands_opt {
-                            let configs: Vec<crate::audio::ParametricBandConfig> = bands.iter().filter(|b| b.enabled).map(|b| {
+                        if let Some(preset) = preset_opt {
+                            let configs: Vec<crate::audio::ParametricBandConfig> = preset.bands.iter().filter(|b| b.enabled).map(|b| {
                                 let f_type = match b.filter_type {
                                     crate::models::FilterType::LowShelf => "low_shelf",
                                     crate::models::FilterType::HighShelf => "high_shelf",
@@ -2406,7 +2408,13 @@ impl LunulaApp {
                                     stages,
                                 }
                             }).collect();
-                            Box::new(crate::audio::ParametricEqEffect::new(name, configs, sample_rate))
+                            Box::new(crate::audio::ParametricEqEffect::with_preamp(
+                                name,
+                                configs,
+                                sample_rate,
+                                preset.preamp_mode,
+                                preset.manual_preamp_db as f64,
+                            ))
                         } else {
                             Box::new(PresetEqEffect::from_preset(name, sample_rate))
                         }
