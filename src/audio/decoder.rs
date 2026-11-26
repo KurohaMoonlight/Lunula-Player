@@ -335,11 +335,22 @@ impl AudioDecoder {
     }
 }
 
+/// Result of a real-file audio scan: true linear peak plus 3-band + overall waveform envelopes.
+#[derive(Clone, Debug, Default)]
+pub struct MultibandWaveformScan {
+    pub peak: f32,
+    pub overall: Vec<f32>,
+    pub bass: Vec<f32>,
+    pub mid: Vec<f32>,
+    pub treble: Vec<f32>,
+    pub is_final: bool,
+}
+
 /// Fast background scanner to determine true linear audio peak of an audio file.
 /// Decodes frames in streaming chunks without memory allocations for playback cache.
 pub fn scan_audio_peak_fast<P: AsRef<Path>>(path: P) -> Result<f32, Box<dyn std::error::Error + Send + Sync>> {
-    let (peak, _) = scan_audio_peak_and_waveform(path, 0)?;
-    Ok(peak)
+    let scan = scan_audio_multiband_waveform(path, 0)?;
+    Ok(scan.peak)
 }
 
 /// Fast background scanner that extracts both the true peak and the real audio waveform envelope.
@@ -347,6 +358,27 @@ pub fn scan_audio_peak_and_waveform<P: AsRef<Path>>(
     path: P,
     waveform_bins: usize,
 ) -> Result<(f32, Vec<f32>), Box<dyn std::error::Error + Send + Sync>> {
+    let scan = scan_audio_multiband_waveform(path, waveform_bins)?;
+    Ok((scan.peak, scan.overall))
+}
+
+/// Fast background scanner that decodes the real audio file and extracts true peak
+/// plus 3-band (Bass <250Hz, Mid 250Hz-4kHz, Treble >4kHz) and overall waveform envelopes.
+pub fn scan_audio_multiband_waveform<P: AsRef<Path>>(
+    path: P,
+    waveform_bins: usize,
+) -> Result<MultibandWaveformScan, Box<dyn std::error::Error + Send + Sync>> {
+    scan_audio_multiband_waveform_progressive(path, waveform_bins, |_| {})
+}
+
+/// Fast clustered & progressive 3-band waveform scanner.
+/// Samples evenly spaced clusters across the track (skipping intermediate packet decodes)
+/// and emits partial updates per-part so the UI renders progressively without waiting for EOF.
+pub fn scan_audio_multiband_waveform_progressive<P: AsRef<Path>, F: FnMut(MultibandWaveformScan)>(
+    path: P,
+    waveform_bins: usize,
+    mut on_progress: F,
+) -> Result<MultibandWaveformScan, Box<dyn std::error::Error + Send + Sync>> {
     let path_ref = path.as_ref();
     let file = File::open(path_ref)?;
     let mss_opts = MediaSourceStreamOptions {
@@ -370,22 +402,82 @@ pub fn scan_audio_peak_and_waveform<P: AsRef<Path>>(
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| "No valid audio track found")?;
     let track_id = track.id;
+    let default_sr = track.codec_params.sample_rate.unwrap_or(44100) as f32;
+    let total_frames = track.codec_params.n_frames;
     let mut decoder = symphonia::default::get_codecs().make(
         &track.codec_params,
         &DecoderOptions::default(),
     )?;
 
     let mut max_peak: f32 = 0.0;
-    let mut packet_peaks: Vec<f32> = Vec::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    // 2-pole cascaded RC crossover state for Bass (<250Hz), Mid (250Hz-4kHz), Treble (>4kHz)
+    let mut lp1 = 0.0f32;
+    let mut lp2 = 0.0f32;
+    let mut mp1 = 0.0f32;
+    let mut mp2 = 0.0f32;
+
+    // Clustered fast path when waveform_bins > 0 and total_frames is known:
+    // Group 512 bins into 256 clusters (2 bins per cluster) and decode 1 packet per cluster.
+    let cluster_size: usize = 2;
+    let num_clusters = if waveform_bins > 0 {
+        (waveform_bins + cluster_size - 1) / cluster_size
+    } else {
+        0
+    };
+    let mut bin_ov = vec![0.0f32; waveform_bins];
+    let mut bin_bass = vec![0.0f32; waveform_bins];
+    let mut bin_mid = vec![0.0f32; waveform_bins];
+    let mut bin_treble = vec![0.0f32; waveform_bins];
+    let mut cluster_ov = vec![0.0f32; num_clusters];
+    let mut cluster_bass = vec![0.0f32; num_clusters];
+    let mut cluster_mid = vec![0.0f32; num_clusters];
+    let mut cluster_treble = vec![0.0f32; num_clusters];
+    let mut cluster_done = vec![false; num_clusters];
+    let mut clusters_filled = 0usize;
+
+    // Fallback sequential packet list when total_frames is unknown
+    let mut pkt_overall: Vec<f32> = Vec::new();
+    let mut pkt_bass: Vec<f32> = Vec::new();
+    let mut pkt_mid: Vec<f32> = Vec::new();
+    let mut pkt_treble: Vec<f32> = Vec::new();
+    let mut pkt_counter: usize = 0;
 
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != track_id {
             continue;
         }
+        pkt_counter += 1;
+
+        // Determine if we can skip decoding this packet in clustered mode
+        let target_cluster = if waveform_bins > 0 {
+            if let Some(n_frames) = total_frames.filter(|&n| n > 0) {
+                let c = ((packet.ts() as u128 * num_clusters as u128) / n_frames as u128)
+                    .min((num_clusters.saturating_sub(1)) as u128) as usize;
+                if cluster_done[c] {
+                    continue;
+                }
+                Some(c)
+            } else {
+                // Unknown total_frames: sample every 4th packet
+                if pkt_counter % 4 != 1 {
+                    continue;
+                }
+                None
+            }
+        } else {
+            None
+        };
+
         match decoder.decode(&packet) {
             Ok(audio_buf_ref) => {
                 let spec = *audio_buf_ref.spec();
+                let channels = spec.channels.count().max(1);
+                let sr = (spec.rate as f32).max(default_sr).max(8000.0);
+                let a_low = 1.0 - (-2.0 * std::f32::consts::PI * 250.0 / sr).exp();
+                let a_mid = 1.0 - (-2.0 * std::f32::consts::PI * 4000.0 / sr).exp();
+
                 let duration = audio_buf_ref.capacity() as u64;
                 let needs_new_buf = match sample_buf {
                     Some(ref b) => b.capacity() < duration as usize,
@@ -396,18 +488,84 @@ pub fn scan_audio_peak_and_waveform<P: AsRef<Path>>(
                 }
                 if let Some(ref mut buf) = sample_buf {
                     buf.copy_interleaved_ref(audio_buf_ref);
-                    let mut pkt_max: f32 = 0.0;
-                    for &s in buf.samples() {
-                        let a = s.abs();
-                        if a > max_peak {
-                            max_peak = a;
+                    let samples = buf.samples();
+                    let mut p_ov: f32 = 0.0;
+                    let mut sum_sq_bass: f32 = 0.0;
+                    let mut sum_sq_mid: f32 = 0.0;
+                    let mut sum_sq_treble: f32 = 0.0;
+                    let mut frame_count: usize = 0;
+
+                    for frame in samples.chunks_exact(channels) {
+                        let mut mono = 0.0f32;
+                        for &s in frame {
+                            let a = s.abs();
+                            if a > max_peak {
+                                max_peak = a;
+                            }
+                            if a > p_ov {
+                                p_ov = a;
+                            }
+                            mono += s;
                         }
-                        if a > pkt_max {
-                            pkt_max = a;
+                        if waveform_bins > 0 {
+                            mono /= channels as f32;
+                            lp1 += a_low * (mono - lp1);
+                            lp2 += a_low * (lp1 - lp2);
+                            mp1 += a_mid * (mono - mp1);
+                            mp2 += a_mid * (mp1 - mp2);
+
+                            let b = lp2;
+                            let m = mp2 - lp2;
+                            let tr = mono - mp2;
+                            sum_sq_bass += b * b;
+                            sum_sq_mid += m * m;
+                            sum_sq_treble += tr * tr;
+                            frame_count += 1;
                         }
                     }
-                    if waveform_bins > 0 {
-                        packet_peaks.push(pkt_max);
+
+                    let inv_n = if frame_count > 0 { 1.0 / frame_count as f32 } else { 0.0 };
+                    let rms_bass = (sum_sq_bass * inv_n).sqrt() * 1.45;
+                    let rms_mid = (sum_sq_mid * inv_n).sqrt() * 1.65;
+                    let rms_treble = (sum_sq_treble * inv_n).sqrt() * 2.20;
+
+                    if let Some(c) = target_cluster {
+                        cluster_done[c] = true;
+                        clusters_filled += 1;
+                        let ov_val = p_ov.clamp(0.02, 1.0);
+                        let b_val = rms_bass.clamp(0.02, 1.0);
+                        let m_val = rms_mid.clamp(0.02, 1.0);
+                        let tr_val = rms_treble.clamp(0.02, 1.0);
+                        cluster_ov[c] = ov_val;
+                        cluster_bass[c] = b_val;
+                        cluster_mid[c] = m_val;
+                        cluster_treble[c] = tr_val;
+
+                        let start_bin = c * cluster_size;
+                        let end_bin = (start_bin + cluster_size).min(waveform_bins);
+                        for bin in start_bin..end_bin {
+                            bin_ov[bin] = ov_val;
+                            bin_bass[bin] = b_val;
+                            bin_mid[bin] = m_val;
+                            bin_treble[bin] = tr_val;
+                        }
+
+                        // Emit progressive per-part update every 16 clusters (~6% of song)
+                        if clusters_filled % 16 == 0 {
+                            on_progress(MultibandWaveformScan {
+                                peak: max_peak,
+                                overall: bin_ov.clone(),
+                                bass: bin_bass.clone(),
+                                mid: bin_mid.clone(),
+                                treble: bin_treble.clone(),
+                                is_final: false,
+                            });
+                        }
+                    } else if waveform_bins > 0 {
+                        pkt_overall.push(p_ov);
+                        pkt_bass.push(rms_bass);
+                        pkt_mid.push(rms_mid);
+                        pkt_treble.push(rms_treble);
                     }
                 }
             }
@@ -416,28 +574,100 @@ pub fn scan_audio_peak_and_waveform<P: AsRef<Path>>(
                 decoder.reset();
                 continue;
             }
-            Err(SymphoniaError::IoError(ref err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(err) => return Err(Box::new(err)),
+            Err(SymphoniaError::IoError(_)) => break,
+            Err(_) => break,
         }
     }
 
-    let mut waveform = Vec::with_capacity(waveform_bins);
-    if waveform_bins > 0 && !packet_peaks.is_empty() {
-        let total_pkts = packet_peaks.len();
-        for bin in 0..waveform_bins {
-            let start = bin * total_pkts / waveform_bins;
-            let end = ((bin + 1) * total_pkts / waveform_bins).max(start + 1).min(total_pkts);
-            let mut bin_max: f32 = 0.0;
-            for &p in &packet_peaks[start..end] {
-                if p > bin_max {
-                    bin_max = p;
-                }
+    if waveform_bins > 0 && clusters_filled > 0 {
+        // Fill any untouched gap clusters from nearest valid neighbor, then linearly interpolate bins
+        for c in 0..num_clusters {
+            if !cluster_done[c] {
+                let prev = if c > 0 { c - 1 } else { 0 };
+                cluster_ov[c] = cluster_ov[prev].max(0.02);
+                cluster_bass[c] = cluster_bass[prev].max(0.02);
+                cluster_mid[c] = cluster_mid[prev].max(0.02);
+                cluster_treble[c] = cluster_treble[prev].max(0.02);
             }
-            waveform.push(bin_max.clamp(0.02, 1.0));
         }
+        // Normalize across the track's own dynamic range so both quiet/dynamic 90s tracks
+        // and loud modern masters fill the waveform display proportionally without clipping
+        let mut band_peak = 0.08f32;
+        for c in 0..num_clusters {
+            band_peak = band_peak
+                .max(cluster_bass[c])
+                .max(cluster_mid[c])
+                .max(cluster_treble[c]);
+        }
+        let norm_scale = 0.90 / band_peak;
+
+        for bin in 0..waveform_bins {
+            let c0 = (bin / cluster_size).min(num_clusters - 1);
+            let c1 = (c0 + 1).min(num_clusters - 1);
+            let t = (bin % cluster_size) as f32 / cluster_size as f32;
+            let raw_ov = cluster_ov[c0] * (1.0 - t) + cluster_ov[c1] * t;
+            let raw_b = cluster_bass[c0] * (1.0 - t) + cluster_bass[c1] * t;
+            let raw_m = cluster_mid[c0] * (1.0 - t) + cluster_mid[c1] * t;
+            let raw_tr = cluster_treble[c0] * (1.0 - t) + cluster_treble[c1] * t;
+
+            bin_ov[bin] = (raw_ov * norm_scale).clamp(0.02, 0.96).powf(0.78);
+            bin_bass[bin] = (raw_b * norm_scale).clamp(0.02, 0.96).powf(0.78);
+            bin_mid[bin] = (raw_m * norm_scale).clamp(0.02, 0.96).powf(0.78);
+            bin_treble[bin] = (raw_tr * norm_scale).clamp(0.02, 0.96).powf(0.78);
+        }
+        return Ok(MultibandWaveformScan {
+            peak: max_peak,
+            overall: bin_ov,
+            bass: bin_bass,
+            mid: bin_mid,
+            treble: bin_treble,
+            is_final: true,
+        });
     }
 
-    Ok((max_peak, waveform))
+    let downsample = |src: &[f32], gain: f32| -> Vec<f32> {
+        let mut out = Vec::with_capacity(waveform_bins);
+        if waveform_bins > 0 && !src.is_empty() {
+            let total_pkts = src.len();
+            for bin in 0..waveform_bins {
+                let start = bin * total_pkts / waveform_bins;
+                let end = ((bin + 1) * total_pkts / waveform_bins).max(start + 1).min(total_pkts);
+                let mut bin_max: f32 = 0.0;
+                for &p in &src[start..end] {
+                    if p > bin_max {
+                        bin_max = p;
+                    }
+                }
+                out.push((bin_max * gain).clamp(0.02, 1.0));
+            }
+        }
+        out
+    };
+
+    let ov_raw = downsample(&pkt_overall, 1.0);
+    let b_raw = downsample(&pkt_bass, 1.0);
+    let m_raw = downsample(&pkt_mid, 1.0);
+    let tr_raw = downsample(&pkt_treble, 1.0);
+
+    let mut band_peak = 0.08f32;
+    for &v in b_raw.iter().chain(m_raw.iter()).chain(tr_raw.iter()) {
+        if v > band_peak {
+            band_peak = v;
+        }
+    }
+    let norm_scale = 0.90 / band_peak;
+    let normalize_vec = |v: Vec<f32>| -> Vec<f32> {
+        v.into_iter().map(|x| (x * norm_scale).clamp(0.02, 0.96).powf(0.78)).collect()
+    };
+
+    Ok(MultibandWaveformScan {
+        peak: max_peak,
+        overall: normalize_vec(ov_raw),
+        bass: normalize_vec(b_raw),
+        mid: normalize_vec(m_raw),
+        treble: normalize_vec(tr_raw),
+        is_final: true,
+    })
 }
 
 #[cfg(test)]

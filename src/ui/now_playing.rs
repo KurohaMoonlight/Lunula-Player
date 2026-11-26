@@ -202,7 +202,7 @@ impl LunulaApp {
 
                 // Smooth Translucent Multi-Band Waveform
                 let center_x = wave_rect.center().x;
-                if self.current_track.waveform.is_empty() && self.current_track.duration > 0.0 {
+                if self.current_track.waveform.is_empty() && self.current_track.duration > 0.0 && self.current_track.file_path.is_none() {
                     let seed = format!("{}_{}_{:.0}", self.current_track.title, self.current_track.artist, self.current_track.duration);
                     let (ov, b, m, tr) = crate::scanner::generate_multiband_waveform(&seed, 512);
                     self.current_track.waveform = ov;
@@ -235,9 +235,9 @@ impl LunulaApp {
                 // Treble (4kHz - 20kHz, bands 28..48)
                 let live_treble = self.spectrum_bars[28..48].iter().cloned().fold(0.0f32, f32::max);
 
-                let bass_boost = if self.is_playing { (1.0 + live_bass * 1.6).min(2.8) } else { 1.0 };
-                let mid_boost = if self.is_playing { (1.0 + live_mid * 1.5).min(2.5) } else { 1.0 };
-                let treble_boost = if self.is_playing { (1.0 + live_treble * 1.8).min(2.8) } else { 1.0 };
+                let bass_boost = if self.is_playing { (1.0 + live_bass * 0.45).min(1.45) } else { 1.0 };
+                let mid_boost = if self.is_playing { (1.0 + live_mid * 0.45).min(1.45) } else { 1.0 };
+                let treble_boost = if self.is_playing { (1.0 + live_treble * 0.55).min(1.55) } else { 1.0 };
 
                 if duration > 0.0 && !samples.is_empty() {
                     let px_step = 2.0;
@@ -277,7 +277,7 @@ impl LunulaApp {
                                 WaveformMode::StackedMultiBand => {
                                     // 3 Layer Bertumpuk (Bass -> Mid -> Treble) scaled to live Volume and real dynamic multi-band energy
                                     // Bass (Foundation / Lows <250Hz in Magenta #D946EF)
-                                    let h_bass = (b_amp * max_wave_height * 1.35 * bass_boost * effective_scale).clamp(1.0, max_wave_height * 0.98);
+                                    let h_bass = (b_amp * max_wave_height * 0.85 * bass_boost * effective_scale).clamp(1.0, max_wave_height * 0.98);
                                     let bass_top = base_y - h_bass;
                                     let (bass_fill, bass_stroke) = if is_played {
                                         (
@@ -667,13 +667,13 @@ impl LunulaApp {
                         });
                         ui.add_space(play_gap);
 
-                        // Floating Play/Pause Button with Morphing Live Oscilloscope Beam
-                        let play_size = Vec2::splat(44.0);
+                        // Floating Play/Pause Button with NCS-style Bass-Reactive Orb Visualizer
+                        let play_size = Vec2::splat(48.0);
                         let (play_rect, play_res) = ui.allocate_exact_size(play_size, egui::Sense::click());
                         let play_hover = ui.ctx().animate_bool(ui.scope_id().with("play_pause_hover"), play_res.hovered());
                         let play_morph = ui.ctx().animate_bool(ui.scope_id().with("play_morph_anim"), self.is_playing);
 
-                        if play_morph > 0.001 && play_morph < 0.999 {
+                        if self.is_playing || (play_morph > 0.001 && play_morph < 0.999) {
                             ui.ctx().request_repaint();
                         }
 
@@ -681,34 +681,65 @@ impl LunulaApp {
                             self.toggle_playback();
                         }
 
-                        let painter = ui.painter_at(play_rect);
+                        let painter = ui.painter();
                         let center = play_rect.center();
 
-                        let shadow_radius = 21.0 + play_hover * 3.0;
-                        let shadow_alpha = (22.0 + play_hover * 25.0) as u8;
-                        painter.circle_filled(center + Vec2::new(0.0, 2.5), shadow_radius, Color32::from_black_alpha(shadow_alpha));
+                        let vol_scale = if self.is_muted { 0.0 } else { self.volume.clamp(0.0, 1.2) };
+                        let effective_gain = if vol_scale <= 0.01 { 0.0 } else { 0.45 + 0.55 * vol_scale.min(1.0) };
+
+                        // Sub-bass & kick peak (bands 0..8, ~20-180 Hz) + mid/high energy
+                        let bass_peak = (self.spectrum_bars[0..8].iter().cloned().fold(0.0f32, f32::max) * effective_gain).clamp(0.0, 1.0);
+                        let low_mid = (self.spectrum_bars[6..16].iter().cloned().fold(0.0f32, f32::max) * effective_gain).clamp(0.0, 1.0);
+                        let high_energy = (self.spectrum_bars[16..36].iter().cloned().fold(0.0f32, f32::max) * effective_gain).clamp(0.0, 1.0);
+
+                        // Real-time Beat / Onset Detector stored in egui temp memory
+                        let beat_id = ui.scope_id().with("ncs_beat_detector");
+                        let (mut bass_avg, mut beat_env) = ui.ctx().data(|d| {
+                            d.get_temp::<(f32, f32)>(beat_id).unwrap_or((0.0, 0.0))
+                        });
+                        if self.is_playing {
+                            bass_avg = bass_avg * 0.93 + bass_peak * 0.07;
+                            let onset = (bass_peak - bass_avg * 1.06).max(0.0);
+                            let hit = (onset * 6.0).clamp(0.0, 1.0);
+                            let target_beat = (hit * 0.85 + bass_peak.powf(2.2) * 0.55).clamp(0.0, 1.0);
+                            if target_beat > beat_env {
+                                beat_env = beat_env * 0.30 + target_beat * 0.70;
+                            } else {
+                                beat_env *= 0.83;
+                            }
+                        } else {
+                            bass_avg *= 0.85;
+                            beat_env *= 0.80;
+                        }
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(beat_id, (bass_avg, beat_env));
+                        });
 
                         let base_col = Color32::from_rgb(15, 23, 42);
                         let hover_col = Color32::from_rgb(2, 132, 199);
                         let circle_col = lerp_color(base_col, hover_col, play_hover);
-                        painter.circle_filled(center, 21.0, circle_col);
 
-                        let mut raw_samples = [0.0f32; 1024];
-                        if let Some(ref engine) = self.audio_engine {
-                            engine.get_visualizer_samples(&mut raw_samples);
+                        // Solid button background fades out as it morphs into the hollow liquid NCS ring
+                        let bg_alpha = ((1.0 - play_morph) * 255.0) as u8;
+                        if bg_alpha > 4 {
+                            let shadow_radius = 22.0 + play_hover * 2.5;
+                            let shadow_alpha = ((22.0 + play_hover * 25.0) * (1.0 - play_morph)) as u8;
+                            painter.circle_filled(center + Vec2::new(0.0, 2.5), shadow_radius, Color32::from_black_alpha(shadow_alpha));
+                            painter.circle_filled(
+                                center,
+                                22.0,
+                                Color32::from_rgba_unmultiplied(circle_col.r(), circle_col.g(), circle_col.b(), bg_alpha),
+                            );
                         }
-                        let vol_scale = if self.is_muted { 0.0 } else { self.volume.clamp(0.0, 1.2) };
 
                         // Morphing transition:
-                        // play_morph = 0.0 -> Stopped/Paused (Play Triangle)
-                        // 0.0 < play_morph <= 0.35 -> Triangle collapses vertically into flat horizontal line ("garis datar")
-                        // 0.35 < play_morph <= 1.0 -> Flat line begins vibrating and dances as live oscilloscope beam
+                        // play_morph < 0.35 -> Play Triangle morphs into hollow ring seed
+                        // play_morph >= 0.35 -> Hollow NCS Liquid-Glob Ring (empty center, fluid beat-reactive outline)
                         if play_morph < 0.35 {
                             let t = (play_morph / 0.35).clamp(0.0, 1.0);
-                            let r = 8.5;
-                            // Morphing triangle: p1 and p2 collapse towards y=center.y
-                            let p1 = center + Vec2::new(-r * 0.6, -r * (1.0 - t));
-                            let p2 = center + Vec2::new(-r * 0.6, r * (1.0 - t));
+                            let r = 8.5 * (1.0 - t * 0.65);
+                            let p1 = center + Vec2::new(-r * 0.6, -r);
+                            let p2 = center + Vec2::new(-r * 0.6, r);
                             let p3 = center + Vec2::new(r * 0.9, 0.0);
                             let alpha = ((1.0 - t) * 255.0) as u8;
                             if alpha > 5 {
@@ -718,51 +749,144 @@ impl LunulaApp {
                                     Stroke::NONE,
                                 ));
                             }
-                            // As t reaches 1.0, draw the emerging flat horizontal line
                             if t > 0.05 {
-                                let line_alpha = (t * 255.0) as u8;
-                                painter.line_segment(
-                                    [Pos2::new(center.x - 12.0, center.y), Pos2::new(center.x + 12.0, center.y)],
-                                    Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 255, 255, line_alpha)),
+                                let ring_alpha = (t * 230.0) as u8;
+                                painter.circle_stroke(
+                                    center,
+                                    10.0 + t * 6.0,
+                                    Stroke::new(2.5, Color32::from_rgba_unmultiplied(14, 165, 233, ring_alpha)),
                                 );
                             }
                         } else {
-                            // Live Mini Oscilloscope Beam inside the button
-                            let wave_intensity = ((play_morph - 0.35) / 0.65).clamp(0.0, 1.0);
-                            let beam_w = 26.0;
-                            let n_pts = 26;
-                            let mut pts = Vec::with_capacity(n_pts);
+                            let ncs_intensity = ((play_morph - 0.35) / 0.65).clamp(0.0, 1.0);
+                            let time = ui.input(|i| i.time) as f32;
 
-                            for p in 0..n_pts {
-                                let frac = p as f32 / (n_pts - 1) as f32;
-                                let px = (center.x - beam_w * 0.5) + frac * beam_w;
-                                let window = (std::f32::consts::PI * frac).sin(); // 0 at edges, 1 at center
-                                let idx = (p * (1024 / n_pts)).min(1023);
-                                let sample = raw_samples[idx] * vol_scale;
-                                // If stopping/paused (wave_intensity -> 0), py becomes center.y (flat horizontal line)
-                                let py = center.y - (sample * 11.0 * window * wave_intensity);
-                                pts.push(Pos2::new(px, py));
+                            // Hollow NCS Liquid-Glob Ring:
+                            // Empty interior, smooth organic fluid outline reacting dynamically to the beat.
+                            let segs = 96;
+                            let mut outer_pts = Vec::with_capacity(segs);
+                            let mut inner_pts = Vec::with_capacity(segs);
+                            let mut liquid2_outer = Vec::with_capacity(segs);
+                            let mut liquid2_inner = Vec::with_capacity(segs);
+
+                            let beat_pulse = beat_env * ncs_intensity;
+                            let base_r = 14.5 + beat_pulse * 5.2 + play_hover * 1.0;
+
+                            // Precompute smoothly interpolated symmetric FFT contour around the circle
+                            let mut raw_disp = vec![0.0f32; segs];
+                            for i in 0..segs {
+                                let angle = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                                // Mirror left/right symmetrically so liquid lobes stay balanced
+                                let sym = ((angle - std::f32::consts::FRAC_PI_2).cos() * 0.5 + 0.5).clamp(0.0, 1.0);
+                                let band_f = sym * 20.0;
+                                let b0 = (band_f.floor() as usize).min(47);
+                                let b1 = (b0 + 1).min(47);
+                                let frac = band_f - b0 as f32;
+                                let spec_val = ((self.spectrum_bars[b0] * (1.0 - frac) + self.spectrum_bars[b1] * frac) * effective_gain).clamp(0.0, 1.0);
+
+                                // Smooth sinusoidal liquid waves (no abs() so peaks & valleys stay rounded like fluid)
+                                let wave1 = (angle * 2.0 + time * 2.4).sin() * (0.4 + beat_pulse * 4.2);
+                                let wave2 = (angle * 3.0 - time * 1.9).cos() * (0.3 + low_mid.powf(1.5) * 3.0 * ncs_intensity);
+                                let wave3 = (angle * 5.0 + time * 3.2).sin() * (0.15 + high_energy.powf(1.5) * 2.0 * ncs_intensity);
+
+                                raw_disp[i] = wave1 + wave2 + wave3 + spec_val.powf(1.5) * (1.2 + beat_pulse * 3.2);
                             }
 
-                            if pts.len() >= 2 {
-                                // Outer neon glow
-                                let glow_alpha = (140.0 * play_morph) as u8;
-                                for seg in pts.windows(2) {
-                                    painter.line_segment([seg[0], seg[1]], Stroke::new(3.8, Color32::from_rgba_unmultiplied(14, 165, 233, glow_alpha)));
-                                }
-                                // Crisp electric beam core
-                                let core_alpha = (255.0 * play_morph) as u8;
-                                for seg in pts.windows(2) {
-                                    painter.line_segment([seg[0], seg[1]], Stroke::new(1.8, Color32::from_rgba_unmultiplied(240, 249, 255, core_alpha)));
-                                }
+                            // 2-pass circular box-blur for pure liquid surface tension
+                            let mut smooth_disp = vec![0.0f32; segs];
+                            for i in 0..segs {
+                                let prev2 = raw_disp[(i + segs - 2) % segs];
+                                let prev1 = raw_disp[(i + segs - 1) % segs];
+                                let curr = raw_disp[i];
+                                let next1 = raw_disp[(i + 1) % segs];
+                                let next2 = raw_disp[(i + 2) % segs];
+                                smooth_disp[i] = (prev2 + prev1 * 2.0 + curr * 3.0 + next1 * 2.0 + next2) / 9.0;
                             }
 
-                            // When hovered while playing, show subtle translucent pause icon overlay
+                            for i in 0..segs {
+                                let angle = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                                let dir = Vec2::new(angle.cos(), angle.sin());
+
+                                let d = smooth_disp[i];
+                                let r_out = (base_r + d).clamp(12.5, 26.5);
+                                // Inner contour breathes with a gentle phase-lagged ripple, keeping the center hollow
+                                let inner_ripple = (angle * 2.0 + time * 2.4 - 0.6).sin() * (0.25 + beat_pulse * 1.5);
+                                let r_in = (base_r - 3.0 - beat_pulse * 1.2 + inner_ripple).clamp(8.5, r_out - 1.8);
+
+                                outer_pts.push(center + dir * r_out);
+                                inner_pts.push(center + dir * r_in);
+
+                                // Secondary overlapping liquid layer (phase-shifted for fluid depth)
+                                let d2 = (angle * 3.0 + time * 2.8).sin() * (0.35 + beat_pulse * 2.6)
+                                    + (angle * 4.0 - time * 2.1).cos() * (0.25 + high_energy.powf(1.5) * 2.0 * ncs_intensity);
+                                let r2_out = (base_r + 0.5 + d2 * 0.85).clamp(12.5, 26.0);
+                                let r2_in = (r2_out - (1.8 + beat_pulse * 1.5)).max(9.0);
+                                liquid2_outer.push(center + dir * r2_out);
+                                liquid2_inner.push(center + dir * r2_in);
+                            }
+
+                            // 1. Soft outer neon glow halo
+                            let mut glow_pts = outer_pts.clone();
+                            glow_pts.push(outer_pts[0]);
+                            painter.add(egui::epaint::PathShape::line(
+                                glow_pts,
+                                Stroke::new(
+                                    4.0 + beat_pulse * 2.0,
+                                    Color32::from_rgba_unmultiplied(14, 165, 233, ((65.0 + beat_pulse * 65.0) * ncs_intensity) as u8),
+                                ),
+                            ));
+
+                            // Helper to build a closed liquid ribbon mesh between inner & outer contours
+                            let build_ring_mesh = |outer: &[Pos2], inner: &[Pos2], col_out: Color32, col_in: Color32| -> egui::epaint::Mesh {
+                                let mut mesh = egui::epaint::Mesh::default();
+                                for i in 0..segs {
+                                    mesh.colored_vertex(outer[i], col_out);
+                                    mesh.colored_vertex(inner[i], col_in);
+                                }
+                                for i in 0..segs {
+                                    let next = (i + 1) % segs;
+                                    let o0 = (i * 2) as u32;
+                                    let i0 = (i * 2 + 1) as u32;
+                                    let o1 = (next * 2) as u32;
+                                    let i1 = (next * 2 + 1) as u32;
+                                    mesh.add_triangle(o0, o1, i0);
+                                    mesh.add_triangle(i0, o1, i1);
+                                }
+                                mesh
+                            };
+
+                            // 2. Primary deep-cyan/electric-blue liquid ring
+                            let ring_col_out = Color32::from_rgba_unmultiplied(14, 165, 233, (235.0 * ncs_intensity) as u8);
+                            let ring_col_in = Color32::from_rgba_unmultiplied(37, 99, 235, (215.0 * ncs_intensity) as u8);
+                            painter.add(egui::Shape::mesh(build_ring_mesh(&outer_pts, &inner_pts, ring_col_out, ring_col_in)));
+
+                            // 3. Secondary overlapping translucent bright-cyan liquid layer
+                            let l2_out = Color32::from_rgba_unmultiplied(125, 211, 252, (150.0 * ncs_intensity) as u8);
+                            let l2_in = Color32::from_rgba_unmultiplied(56, 189, 248, (90.0 * ncs_intensity) as u8);
+                            painter.add(egui::Shape::mesh(build_ring_mesh(&liquid2_outer, &liquid2_inner, l2_out, l2_in)));
+
+                            // 4. Crisp bright liquid rim highlight
+                            let mut rim_pts = outer_pts;
+                            rim_pts.push(rim_pts[0]);
+                            painter.add(egui::epaint::PathShape::line(
+                                rim_pts,
+                                Stroke::new(
+                                    1.2,
+                                    Color32::from_rgba_unmultiplied(224, 242, 254, (230.0 * ncs_intensity) as u8),
+                                ),
+                            ));
+
+                            // When hovered while playing, show subtle translucent dark backdrop + pause icon in the hollow center
                             if play_hover > 0.05 {
-                                let pause_alpha = (play_hover * 210.0) as u8;
+                                painter.circle_filled(
+                                    center,
+                                    12.5,
+                                    Color32::from_rgba_unmultiplied(15, 23, 42, (play_hover * 180.0) as u8),
+                                );
+                                let pause_alpha = (play_hover * 240.0) as u8;
                                 let bar_w = 3.0;
-                                let bar_h = 11.0;
-                                let gap = 2.5;
+                                let bar_h = 10.5;
+                                let gap = 2.4;
                                 painter.rect_filled(
                                     Rect::from_center_size(center - Vec2::new(gap + bar_w * 0.5, 0.0), Vec2::new(bar_w, bar_h)),
                                     1.5,
@@ -1020,7 +1144,7 @@ impl LunulaApp {
             (sw, lw)
         };
 
-        let stage_h = (ui.available_height() - 8.0).clamp(160.0, 420.0);
+        let stage_h = (ui.available_height() - 8.0).clamp(240.0, 420.0);
 
         ui.horizontal(|ui| {
             // Left: Spectrum Analyzer
@@ -1048,7 +1172,9 @@ impl LunulaApp {
             }
         }
 
+        let target_h = ui.available_height();
         crate::ui::components::render_card_frame(ui, |ui| {
+            ui.set_min_height((target_h - 32.0).max(140.0));
             ui.vertical(|ui| {
                 // 1. Sleek Modern Header Bar
                 ui.horizontal(|ui| {
@@ -1318,7 +1444,7 @@ impl LunulaApp {
                 } else {
                     // Empty state
                     ui.vertical_centered(|ui| {
-                        ui.add_space(28.0);
+                        ui.add_space(16.0);
                         ui.label(egui::RichText::new("🎙️").size(36.0));
                         ui.add_space(8.0);
                         ui.label(
@@ -1328,10 +1454,13 @@ impl LunulaApp {
                                 .color(Color32::from_rgb(15, 23, 42)),
                         );
                         ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new("Simpan file .lrc di folder lagu dengan nama yang sama, atau muat secara manual.")
-                                .size(11.5)
-                                .color(Color32::from_rgb(100, 116, 139)),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Simpan file .lrc di folder lagu dengan nama yang sama, atau muat secara manual.")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(100, 116, 139)),
+                            )
+                            .wrap(),
                         );
                         ui.add_space(14.0);
                         if ui.add(

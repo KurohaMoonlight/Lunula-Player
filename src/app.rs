@@ -185,8 +185,8 @@ pub struct LunulaApp {
     pub cover_req_tx: std::sync::mpsc::Sender<(String, String)>,
     pub cover_res_rx: std::sync::mpsc::Receiver<CoverLoadResult>,
     pub pending_cover_loads: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    pub peak_scan_tx: std::sync::mpsc::Sender<(String, f32, Vec<f32>)>,
-    pub peak_scan_rx: std::sync::mpsc::Receiver<(String, f32, Vec<f32>)>,
+    pub peak_scan_tx: std::sync::mpsc::Sender<(String, crate::audio::MultibandWaveformScan)>,
+    pub peak_scan_rx: std::sync::mpsc::Receiver<(String, crate::audio::MultibandWaveformScan)>,
     pub selected_output_device: Option<String>,
     pub available_output_devices: Vec<crate::audio::backend::OutputDeviceInfo>,
 
@@ -344,7 +344,7 @@ impl LunulaApp {
         let (cover_req_tx, cover_req_rx) = std::sync::mpsc::channel::<(String, String)>();
         let (cover_res_tx, cover_res_rx) = std::sync::mpsc::channel::<CoverLoadResult>();
         let pending_cover_loads = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        let (peak_scan_tx, peak_scan_rx) = std::sync::mpsc::channel::<(String, f32, Vec<f32>)>();
+        let (peak_scan_tx, peak_scan_rx) = std::sync::mpsc::channel::<(String, crate::audio::MultibandWaveformScan)>();
 
         let _ = std::thread::Builder::new()
             .name("lunula-cover-loader".into())
@@ -663,6 +663,7 @@ impl LunulaApp {
                         &app.current_track.artist,
                     )
                 });
+                app.trigger_background_peak_scan(&app.current_track);
             }
             if !state.custom_playlists.is_empty() {
                 app.custom_playlists = state.custom_playlists;
@@ -905,9 +906,9 @@ impl LunulaApp {
         self.invalidate_chain_cache();
     }
 
-    /// Background non-blocking worker: calculates true audio peak and real waveform envelope if track lacks peak tag
+    /// Background non-blocking worker: calculates true audio peak and real 3-band waveform envelope
     pub fn trigger_background_peak_scan(&self, track: &Track) {
-        if track.replay_gain.track_peak.is_none() {
+        if track.replay_gain.track_peak.is_none() || track.waveform_bass.is_empty() {
             if let Some(ref path_str) = track.file_path {
                 let path = std::path::PathBuf::from(path_str);
                 if path.is_file() {
@@ -916,8 +917,16 @@ impl LunulaApp {
                     std::thread::Builder::new()
                         .name("lunula-peak-scan".into())
                         .spawn(move || {
-                            if let Ok((peak, wave)) = crate::audio::scan_audio_peak_and_waveform(&path, 512) {
-                                let _ = tx.send((path_str_cloned, peak, wave));
+                            let tx_prog = tx.clone();
+                            let path_prog = path_str_cloned.clone();
+                            if let Ok(scan) = crate::audio::scan_audio_multiband_waveform_progressive(
+                                &path,
+                                512,
+                                move |partial| {
+                                    let _ = tx_prog.send((path_prog.clone(), partial));
+                                },
+                            ) {
+                                let _ = tx.send((path_str_cloned, scan));
                             }
                         })
                         .ok();
@@ -1062,7 +1071,7 @@ impl LunulaApp {
             if sample_rate > 0 {
                 next_t.sample_rate = sample_rate;
             }
-            if next_t.waveform.is_empty() && next_t.duration > 0.0 {
+            if next_t.waveform.is_empty() && next_t.duration > 0.0 && next_t.file_path.is_none() {
                 let seed = format!("{}_{}_{:.0}", next_t.title, next_t.artist, next_t.duration);
                 let (ov, b, m, tr) = crate::scanner::generate_multiband_waveform(&seed, 512);
                 next_t.waveform = ov;
@@ -1106,7 +1115,7 @@ impl LunulaApp {
     }
 
     pub fn play_track(&mut self, mut track: Track) {
-        if track.waveform.is_empty() && track.duration > 0.0 {
+        if track.waveform.is_empty() && track.duration > 0.0 && track.file_path.is_none() {
             let seed = format!("{}_{}_{:.0}", track.title, track.artist, track.duration);
             let (ov, b, m, tr) = crate::scanner::generate_multiband_waveform(&seed, 512);
             track.waveform = ov;
@@ -1166,6 +1175,9 @@ impl LunulaApp {
             }
         } else {
             self.is_playing = true;
+            if self.current_track.waveform_bass.is_empty() {
+                self.trigger_background_peak_scan(&self.current_track);
+            }
             let eff_vol = self.current_effective_volume();
             if let Some(ref engine) = self.audio_engine {
                 if engine.playback_state() == crate::audio::PlaybackState::Paused {
@@ -2693,24 +2705,40 @@ impl eframe::App for LunulaApp {
             ctx.request_repaint();
         }
 
-        // Drain scanned track peaks & physical waveforms from background peak scanner
+        // Drain scanned track peaks & physical 3-band waveforms from background peak scanner
         let mut peak_received = false;
-        while let Ok((path, peak, wave)) = self.peak_scan_rx.try_recv() {
+        while let Ok((path, scan)) = self.peak_scan_rx.try_recv() {
+            let is_final = scan.is_final;
             if self.current_track.file_path.as_deref() == Some(&path) {
-                self.current_track.replay_gain.track_peak = Some(peak);
-                if !wave.is_empty() {
-                    self.current_track.waveform = wave;
+                if is_final || self.current_track.replay_gain.track_peak.is_none() {
+                    self.current_track.replay_gain.track_peak = Some(scan.peak);
                 }
-                self.update_effective_replay_gain();
-                self.invalidate_chain_cache();
-            }
-            for t in self.playlist.iter_mut() {
-                if t.file_path.as_deref() == Some(&path) {
-                    t.replay_gain.track_peak = Some(peak);
-                    // Hemat RAM: waveform tidak perlu disimpan di ribuan lagu playlist, cukup di current_track
+                if !scan.overall.is_empty() {
+                    self.current_track.waveform = scan.overall;
+                }
+                if !scan.bass.is_empty() {
+                    self.current_track.waveform_bass = scan.bass;
+                }
+                if !scan.mid.is_empty() {
+                    self.current_track.waveform_mid = scan.mid;
+                }
+                if !scan.treble.is_empty() {
+                    self.current_track.waveform_treble = scan.treble;
+                }
+                if is_final {
+                    self.update_effective_replay_gain();
+                    self.invalidate_chain_cache();
                 }
             }
-            peak_received = true;
+            if is_final {
+                for t in self.playlist.iter_mut() {
+                    if t.file_path.as_deref() == Some(&path) {
+                        t.replay_gain.track_peak = Some(scan.peak);
+                        // Hemat RAM: waveform tidak perlu disimpan di ribuan lagu playlist, cukup di current_track
+                    }
+                }
+                peak_received = true;
+            }
             ctx.request_repaint();
         }
 
@@ -3439,9 +3467,9 @@ impl eframe::App for LunulaApp {
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new("🔌 PERANGKAT TERPUTUS (HOT-UNPLUG)").strong().size(11.5).color(Color32::from_rgb(185, 28, 28)));
-                                ui.label(egui::RichText::new(format!("\"{}\" terputus. Pemutaran dijeda aman. Lunula akan melanjutkan otomatis saat perangkat kembali terdeteksi.", dev_str)).size(11.0).color(Color32::from_rgb(127, 29, 29)));
+                                ui.add(egui::Label::new(egui::RichText::new(format!("\"{}\" terputus. Pemutaran dijeda aman. Lunula akan melanjutkan otomatis saat perangkat kembali terdeteksi.", dev_str)).size(11.0).color(Color32::from_rgb(127, 29, 29))).wrap());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.button(egui::RichText::new("Tutup Notifikasi").size(10.0)).clicked() {
                                         self.unplug_notification_timer = 0.0;
@@ -3511,7 +3539,7 @@ impl eframe::App for LunulaApp {
                                             });
                                         });
                                         ui.add_space(4.0);
-                                        self.render_modular_patchbay_canvas(ui, Vec2::new(ui.available_width(), 130.0));
+                                        self.render_modular_patchbay_canvas(ui, Vec2::new(ui.available_width(), 215.0));
                                     });
                                 });
 
@@ -3542,9 +3570,9 @@ impl eframe::App for LunulaApp {
                                             .corner_radius(8.0)
                                             .inner_margin(egui::Margin::symmetric(14, 8))
                                             .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
+                                                ui.horizontal_wrapped(|ui| {
                                                     ui.label(egui::RichText::new("⚠️ TRANSPARANSI HARDWARE BIT-PERFECT:").strong().size(12.0).color(Color32::from_rgb(180, 83, 9)));
-                                                    ui.label(egui::RichText::new(msg).size(11.5).color(Color32::from_rgb(146, 64, 14)));
+                                                    ui.add(egui::Label::new(egui::RichText::new(msg).size(11.5).color(Color32::from_rgb(146, 64, 14))).wrap());
                                                 });
                                             });
                                         ui.add_space(6.0);
@@ -3559,9 +3587,9 @@ impl eframe::App for LunulaApp {
                                         .corner_radius(8.0)
                                         .inner_margin(egui::Margin::symmetric(14, 8))
                                         .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 ui.label(egui::RichText::new("🔴 JALUR SINYAL AUDIO TERPUTUS:").strong().size(12.5).color(Color32::from_rgb(185, 28, 28)));
-                                                ui.label(egui::RichText::new("Lagu tidak dapat berbunyi karena sambungan rantai audio (RAM Buffer / DSP / DAC) terputus. Klik tanda ✕ merah di atas untuk menyambung!").size(12.0).color(Color32::from_rgb(153, 27, 27)));
+                                                ui.add(egui::Label::new(egui::RichText::new("Lagu tidak dapat berbunyi karena sambungan rantai audio (RAM Buffer / DSP / DAC) terputus. Klik tanda ✕ merah di atas untuk menyambung!").size(12.0).color(Color32::from_rgb(153, 27, 27))).wrap());
                                             });
                                         });
                                     ui.add_space(6.0);
@@ -5269,7 +5297,8 @@ mod tests {
         assert_eq!(app.current_track.waveform_mid.len(), 512);
         assert_eq!(app.current_track.waveform_treble.len(), 512);
 
-        // 2. Playing a track with empty waveform must immediately generate 512-point multiband data
+        // 2. Playing a track without file_path (virtual track) generates 512-point fallback,
+        // while real file tracks wait for the background decoder without fake gimmick waves
         let mut track = crate::models::Track::default();
         track.title = "Bohemian Rhapsody".to_string();
         track.artist = "Queen".to_string();
@@ -5278,26 +5307,42 @@ mod tests {
         assert!(track.waveform.is_empty());
 
         app.play_track(track);
-        assert_eq!(app.current_track.waveform.len(), 512);
-        assert_eq!(app.current_track.waveform_bass.len(), 512);
-        assert_eq!(app.current_track.waveform_mid.len(), 512);
-        assert_eq!(app.current_track.waveform_treble.len(), 512);
+        assert!(app.current_track.waveform.is_empty());
         // Ensure no raw image allocations are hoarded on the struct
         assert!(app.current_cover_bytes.is_none());
 
-        // 3. Background peak and waveform streaming channel must update physical waveform seamlessly
-        let real_wave = vec![0.75f32; 512];
-        let _ = app.peak_scan_tx.send(("test_queen.flac".to_string(), 0.98, real_wave.clone()));
-        if let Ok((path, peak, wave)) = app.peak_scan_rx.try_recv() {
+        // 3. Background peak and 3-band waveform streaming channel must update physical waveform seamlessly
+        let real_scan = crate::audio::MultibandWaveformScan {
+            peak: 0.98,
+            overall: vec![0.75f32; 512],
+            bass: vec![0.80f32; 512],
+            mid: vec![0.60f32; 512],
+            treble: vec![0.40f32; 512],
+            is_final: true,
+        };
+        let _ = app.peak_scan_tx.send(("test_queen.flac".to_string(), real_scan));
+        if let Ok((path, scan)) = app.peak_scan_rx.try_recv() {
             if app.current_track.file_path.as_deref() == Some(&path) {
-                app.current_track.replay_gain.track_peak = Some(peak);
-                if !wave.is_empty() {
-                    app.current_track.waveform = wave;
+                app.current_track.replay_gain.track_peak = Some(scan.peak);
+                if !scan.overall.is_empty() {
+                    app.current_track.waveform = scan.overall;
+                }
+                if !scan.bass.is_empty() {
+                    app.current_track.waveform_bass = scan.bass;
+                }
+                if !scan.mid.is_empty() {
+                    app.current_track.waveform_mid = scan.mid;
+                }
+                if !scan.treble.is_empty() {
+                    app.current_track.waveform_treble = scan.treble;
                 }
             }
         }
         assert_eq!(app.current_track.replay_gain.track_peak, Some(0.98));
         assert_eq!(app.current_track.waveform[0], 0.75);
+        assert_eq!(app.current_track.waveform_bass[0], 0.80);
+        assert_eq!(app.current_track.waveform_mid[0], 0.60);
+        assert_eq!(app.current_track.waveform_treble[0], 0.40);
 
         // 4. Album cover cache must enforce strict bounded capacity
         if let Ok(mut cache) = app.album_cover_cache.lock() {

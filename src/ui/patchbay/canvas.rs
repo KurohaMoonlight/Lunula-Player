@@ -278,8 +278,10 @@ impl LunulaApp {
         // Therefore, setting the pre-transform clip rect to ts.inverse() * canvas_rect via set_clip_rect()
         // (which bypasses with_clip_rect's self.clip_rect intersection) guarantees that post-transform
         // on-screen clip rect is EXACTLY canvas_rect at any zoom level, preventing horizontal/vertical clipping!
+        let visible_clip = canvas_rect.intersect(ui.clip_rect());
+        let has_visible_clip = visible_clip.is_positive();
         let mut painter = ui.ctx().layer_painter(canvas_layer_id);
-        painter.set_clip_rect(ts.inverse() * canvas_rect);
+        painter.set_clip_rect(if has_visible_clip { ts.inverse() * visible_clip } else { Rect::NOTHING });
 
         // Virtual pointer coordinates mapped through inverse TSTransform
         let mouse_pos = if is_canvas_blocked { None } else { raw_pointer_pos.map(|p| ts.inverse() * p) };
@@ -4435,7 +4437,7 @@ impl LunulaApp {
         // Dedicated Foreground HUD Painter (drawn on Order::Foreground so HUD is ALWAYS on top of nodes)
         let hud_layer_id = egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("patchbay_canvas_hud"));
         let mut hud_painter = ui.ctx().layer_painter(hud_layer_id);
-        hud_painter.set_clip_rect(canvas_rect);
+        hud_painter.set_clip_rect(if has_visible_clip { visible_clip } else { Rect::NOTHING });
 
         // Floating Zoom Indicator Pill (bottom-left)
         let zoom_pct = (self.patchbay_zoom * 100.0).round() as i32;

@@ -10,7 +10,7 @@ pub mod visualizer;
 
 pub use autoeq::parse_autoeq_text;
 
-pub use decoder::{AudioDecoder, scan_audio_peak_fast, scan_audio_peak_and_waveform};
+pub use decoder::{AudioDecoder, MultibandWaveformScan, scan_audio_peak_fast, scan_audio_peak_and_waveform, scan_audio_multiband_waveform, scan_audio_multiband_waveform_progressive};
 pub use dsp::{
     analyze_signal_chain, analyze_signal_chain_with_context, analyze_signal_chain_advanced, ActionableRemedy, AnalogPreampEffect, BandPassFilterEffect, BassGuardEffect, CompressorEffect, CrossoverHighEffect, CrossoverLowEffect, DiagnosticSeverity, DspPipeline, DynamicLoudnessEffect, EdgeAnalysisReport, GraphicEqEffect, GraphAnalysisReport, HighPassFilterEffect, LowPassFilterEffect, MixerEffect, NodeAnalysisReport, NodeSafetyStatus, OpticalLevelerEffect,
     ParametricBandConfig, ParametricEqEffect, PassthroughEffect, PresetEqEffect, RemedyAction, SplitterEffect, SteppedAttenuatorEffect, StereoBalanceEffect, StereoMatrixEffect, StereoWidenerEffect, TimeAlignmentEffect, TubeWarmerEffect,

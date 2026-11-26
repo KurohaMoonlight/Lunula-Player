@@ -330,7 +330,9 @@ impl LunulaApp {
     }
 
     pub fn render_spectrum_visualizer(&mut self, ui: &mut egui::Ui) {
+        let target_h = ui.available_height();
         render_card_frame(ui, |ui| {
+            ui.set_min_height((target_h - 32.0).max(140.0));
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("REAL-TIME SPECTRUM ANALYZER").strong().size(13.5).color(Color32::from_rgb(15, 23, 42)));
