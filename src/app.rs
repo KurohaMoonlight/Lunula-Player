@@ -181,7 +181,11 @@ pub struct LunulaApp {
     pub dac_clip_r: bool,
     pub current_cover_bytes: Option<Vec<u8>>,
     pub current_cover_texture: Option<eframe::egui::TextureHandle>,
+    pub current_cover_color: Option<eframe::egui::Color32>,
+    pub cover_fade_start: Option<f64>,
+    pub show_cover_lightbox: bool,
     pub album_cover_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Option<eframe::egui::TextureHandle>>>>,
+    pub album_color_cache: std::collections::HashMap<String, eframe::egui::Color32>,
     pub cover_req_tx: std::sync::mpsc::Sender<(String, String)>,
     pub cover_res_rx: std::sync::mpsc::Receiver<CoverLoadResult>,
     pub pending_cover_loads: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
@@ -253,6 +257,70 @@ pub struct LunulaApp {
     pub binding_rule_search: String,
     pub show_binding_options_popover: bool,
     pub last_applied_auto_preset: Option<String>,
+}
+
+/// Extracts a vibrant dominant accent color from RGBA image bytes for ambient cover glow.
+pub fn extract_dominant_cover_color(pixels: &[u8]) -> eframe::egui::Color32 {
+    let total_pixels = pixels.len() / 4;
+    if total_pixels == 0 {
+        return eframe::egui::Color32::from_rgb(14, 165, 233);
+    }
+
+    let step = (total_pixels / 400).max(1);
+    let mut vib_r: u64 = 0;
+    let mut vib_g: u64 = 0;
+    let mut vib_b: u64 = 0;
+    let mut vib_weight: u64 = 0;
+
+    let mut all_r: u64 = 0;
+    let mut all_g: u64 = 0;
+    let mut all_b: u64 = 0;
+    let mut all_count: u64 = 0;
+
+    for idx in (0..total_pixels).step_by(step) {
+        let off = idx * 4;
+        let a = pixels[off + 3];
+        if a < 128 {
+            continue;
+        }
+        let r = pixels[off] as u64;
+        let g = pixels[off + 1] as u64;
+        let b = pixels[off + 2] as u64;
+
+        all_r += r;
+        all_g += g;
+        all_b += b;
+        all_count += 1;
+
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let sat = if max_c > 0 { ((max_c - min_c) * 100) / max_c } else { 0 };
+        let lum = (r * 299 + g * 587 + b * 114) / 1000;
+
+        if sat >= 22 && lum >= 30 && lum <= 225 {
+            let weight = sat + 10;
+            vib_r += r * weight;
+            vib_g += g * weight;
+            vib_b += b * weight;
+            vib_weight += weight;
+        }
+    }
+
+    if vib_weight > 0 {
+        eframe::egui::Color32::from_rgb(
+            (vib_r / vib_weight).min(255) as u8,
+            (vib_g / vib_weight).min(255) as u8,
+            (vib_b / vib_weight).min(255) as u8,
+        )
+    } else if all_count > 0 {
+        eframe::egui::Color32::from_rgb(
+            (all_r / all_count).min(255) as u8,
+            (all_g / all_count).min(255) as u8,
+            (all_b / all_count).min(255) as u8,
+        )
+    } else {
+        eframe::egui::Color32::from_rgb(14, 165, 233)
+    }
 }
 
 pub struct CoverLoadResult {
@@ -564,7 +632,11 @@ impl LunulaApp {
             dac_clip_r: false,
             current_cover_bytes: None,
             current_cover_texture: None,
+            current_cover_color: None,
+            cover_fade_start: None,
+            show_cover_lightbox: false,
             album_cover_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            album_color_cache: std::collections::HashMap::new(),
             cover_req_tx,
             cover_res_rx,
             pending_cover_loads,
@@ -1085,6 +1157,8 @@ impl LunulaApp {
         self.is_playing = true;
         self.current_cover_bytes = None;
         self.current_cover_texture = None;
+        self.current_cover_color = None;
+        self.cover_fade_start = None;
         self.current_lyrics = self.current_track.file_path.as_ref().and_then(|p| {
             crate::lyrics::Lyrics::load_for_track_smart(
                 std::path::Path::new(p),
@@ -1128,7 +1202,9 @@ impl LunulaApp {
         self.is_playing = true;
         self.trigger_background_peak_scan(&self.current_track);
         self.current_cover_bytes = None;
-        self.current_cover_texture = None; // Reset so next frame builds the new texture
+        self.current_cover_texture = None;
+        self.current_cover_color = None;
+        self.cover_fade_start = None; // Reset so next frame builds the new texture
         self.current_lyrics = self.current_track.file_path.as_ref().and_then(|p| {
             crate::lyrics::Lyrics::load_for_track_smart(
                 std::path::Path::new(p),
@@ -2694,6 +2770,15 @@ impl eframe::App for LunulaApp {
 
         // Drain loaded covers from background thread into egui texture cache (bounded to 32 entries)
         while let Ok(result) = self.cover_res_rx.try_recv() {
+            if let Some((_, ref pixels)) = result.image_data {
+                let dom_col = extract_dominant_cover_color(pixels);
+                if self.album_color_cache.len() >= 64 {
+                    if let Some(first_k) = self.album_color_cache.keys().next().cloned() {
+                        self.album_color_cache.remove(&first_k);
+                    }
+                }
+                self.album_color_cache.insert(result.key.clone(), dom_col);
+            }
             let tex = result.image_data.map(|(size, pixels)| {
                 let color_image = eframe::egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
                 ctx.load_texture(&format!("art_{}", result.key), color_image, eframe::egui::TextureOptions::LINEAR)
@@ -3222,6 +3307,10 @@ impl eframe::App for LunulaApp {
                 self.current_track.file_path.clone().unwrap_or_else(|| self.current_track.title.clone())
             };
             self.current_cover_texture = self.get_album_cover_texture(&ctx, &key, self.current_track.file_path.as_deref());
+            if self.current_cover_texture.is_some() {
+                self.current_cover_color = self.album_color_cache.get(&key).copied();
+                self.cover_fade_start = Some(ctx.input(|i| i.time));
+            }
         }
 
         // Global Keyboard Shortcuts (active when no text field has focus)
@@ -3942,6 +4031,9 @@ impl eframe::App for LunulaApp {
         }
         if self.show_import_password_modal {
             self.render_import_password_modal(ui.ctx());
+        }
+        if self.show_cover_lightbox {
+            self.render_cover_lightbox_modal(ui.ctx());
         }
 
         

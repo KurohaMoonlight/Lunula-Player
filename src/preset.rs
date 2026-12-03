@@ -2110,14 +2110,14 @@ impl LunulaApp {
     }
 
     /// Renders an authentic, zoom-to-fit mini modular studio canvas preview
-    /// with exact dot grid, modular node cards, accent bars, I/O jacks, and cubic bezier patchbay cables.
+    /// preserving the original patchbay module card shape, header accent bar, parameter summary, I/O jacks, and bezier cables.
     pub fn render_mini_canvas_preview(ui: &mut egui::Ui, preset: &SignalChainPreset, size: Vec2) {
         let (canvas_rect, _resp) = ui.allocate_exact_size(size, egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(canvas_rect);
 
         // Canvas Background: Clean Nordic Studio Frame
-        painter.rect_filled(canvas_rect, 8.0, Color32::from_rgb(248, 250, 252));
-        painter.rect_stroke(canvas_rect, 8.0, Stroke::new(1.2, Color32::from_rgb(226, 232, 240)), egui::StrokeKind::Inside);
+        painter.rect_filled(canvas_rect, 10.0, Color32::from_rgb(248, 250, 252));
+        painter.rect_stroke(canvas_rect, 10.0, Stroke::new(1.0, Color32::from_rgb(226, 232, 240)), egui::StrokeKind::Inside);
 
         if preset.nodes.is_empty() {
             painter.text(
@@ -2147,35 +2147,36 @@ impl LunulaApp {
         let graph_w = (max_x - min_x).max(200.0);
         let graph_h = (max_y - min_y).max(90.0);
 
-        let pad_x = 16.0;
-        let pad_y = 14.0;
+        let pad_x = 18.0;
+        let pad_top = 14.0;
+        let pad_bottom = 24.0; // Reserve space for bottom telemetry watermark
         let avail_w = (canvas_rect.width() - pad_x * 2.0).max(40.0);
-        let avail_h = (canvas_rect.height() - pad_y * 2.0).max(40.0);
+        let avail_h = (canvas_rect.height() - pad_top - pad_bottom).max(40.0);
 
-        let scale = (avail_w / graph_w).min(avail_h / graph_h).clamp(0.24, 0.85);
+        let scale = (avail_w / graph_w).min(avail_h / graph_h).clamp(0.22, 0.85);
 
         let scaled_w = graph_w * scale;
         let scaled_h = graph_h * scale;
         let origin_x = canvas_rect.min.x + (canvas_rect.width() - scaled_w) * 0.5 - min_x * scale;
-        let origin_y = canvas_rect.min.y + (canvas_rect.height() - scaled_h) * 0.5 - min_y * scale;
+        let origin_y = canvas_rect.min.y + pad_top + (avail_h - scaled_h) * 0.5 - min_y * scale;
 
         let transform = |x: f32, y: f32| -> Pos2 {
             Pos2::new(origin_x + x * scale, origin_y + y * scale)
         };
 
-        // Draw authentic dot grid
+        // Subtle dot grid
         let grid_step = (24.0 * scale).max(12.0);
-        let mut gx = canvas_rect.min.x + 8.0;
-        while gx < canvas_rect.max.x - 8.0 {
-            let mut gy = canvas_rect.min.y + 8.0;
-            while gy < canvas_rect.max.y - 8.0 {
-                painter.circle_filled(Pos2::new(gx, gy), 1.0, Color32::from_rgb(226, 232, 240));
+        let mut gx = canvas_rect.min.x + 10.0;
+        while gx < canvas_rect.max.x - 10.0 {
+            let mut gy = canvas_rect.min.y + 10.0;
+            while gy < canvas_rect.max.y - 10.0 {
+                painter.circle_filled(Pos2::new(gx, gy), 0.9, Color32::from_rgb(226, 232, 240));
                 gy += grid_step;
             }
             gx += grid_step;
         }
 
-        // 1. Draw Cubic Bezier Patchbay Cables
+        // 1. Draw Smooth Cubic Bezier Patchbay Cables
         for conn in &preset.connections {
             let from_node = preset.nodes.iter().find(|n| n.id == conn.from_node);
             let to_node = preset.nodes.iter().find(|n| n.id == conn.to_node);
@@ -2205,7 +2206,7 @@ impl LunulaApp {
                 let cp1 = Pos2::new(p_start.x + dx, p_start.y);
                 let cp2 = Pos2::new(p_end.x - dx, p_end.y);
 
-                let steps = 18;
+                let steps = 20;
                 let mut pts = Vec::with_capacity(steps + 1);
                 for s in 0..=steps {
                     let t = s as f32 / steps as f32;
@@ -2215,87 +2216,137 @@ impl LunulaApp {
                     pts.push(Pos2::new(x, y));
                 }
 
-                // Glow underlay + main cable line
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new((3.2 * scale).clamp(1.5, 3.2), Color32::from_rgb(199, 210, 254))));
-                painter.add(egui::Shape::line(pts, Stroke::new((1.8 * scale).clamp(1.0, 2.0), Color32::from_rgb(79, 70, 229))));
+                // Soft translucent glow + crisp signal wire
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new((3.2 * scale).clamp(1.6, 3.2), Color32::from_rgba_unmultiplied(99, 102, 241, 48))));
+                painter.add(egui::Shape::line(pts, Stroke::new((1.7 * scale).clamp(1.1, 2.0), Color32::from_rgba_unmultiplied(79, 70, 229, 200))));
 
                 // Jack plugs
-                let jack_r = (2.6 * scale).clamp(1.5, 3.0);
+                let jack_r = (2.4 * scale).clamp(1.4, 2.8);
                 painter.circle_filled(p_start, jack_r, Color32::from_rgb(67, 56, 202));
                 painter.circle_filled(p_end, jack_r, Color32::from_rgb(67, 56, 202));
             }
         }
 
-        // 2. Draw Modular Nodes
+        // 2. Draw Original-Shape Modular Node Cards (cleanly scaled & clipped)
         for node in &preset.nodes {
             let sz = crate::ui::patchbay::types::get_node_size(&node.node_type);
             let top_left = transform(node.pos[0], node.pos[1]);
             let node_w = sz.x * scale;
             let node_h = sz.y * scale;
             let node_rect = Rect::from_min_size(top_left, Vec2::new(node_w, node_h));
+            let rounding = (6.0 * scale).clamp(3.5, 6.0);
 
-            // Node card background
-            painter.rect_filled(node_rect, (6.0 * scale).clamp(3.0, 6.0), Color32::WHITE);
+            let node_id = ui.scope_id().with("mini_patch_node").with(node.id);
+            let node_res = ui.interact(node_rect, node_id, egui::Sense::hover());
+            let is_hovered = node_res.hovered();
+
+            let (strip_bg, accent_col) = match &node.node_type {
+                NodeType::Source => (Color32::from_rgb(238, 242, 255), Color32::from_rgb(79, 70, 229)),
+                NodeType::Endpoint => (Color32::from_rgb(236, 253, 245), Color32::from_rgb(16, 185, 129)),
+                NodeType::Dsp | NodeType::SavedEqPreset(_) => (Color32::from_rgb(245, 243, 255), Color32::from_rgb(139, 92, 246)),
+                NodeType::TubeWarmer | NodeType::AnalogPreamp => (Color32::from_rgb(254, 243, 199), Color32::from_rgb(245, 158, 11)),
+                _ => (Color32::from_rgb(241, 245, 249), Color32::from_rgb(14, 165, 233)),
+            };
+
+            // Subtle card shadow
+            painter.rect_filled(
+                node_rect.translate(Vec2::new(0.0, 1.5)),
+                rounding,
+                Color32::from_rgba_unmultiplied(15, 23, 42, if is_hovered { 24 } else { 12 }),
+            );
+
+            // Node card background & border
+            painter.rect_filled(node_rect, rounding, Color32::WHITE);
+
+            // Header accent bar (clipped to top of card)
+            let strip_h = (17.0 * scale).clamp(10.0, 18.0);
+            let strip_rect = Rect::from_min_size(node_rect.min, Vec2::new(node_rect.width(), strip_h));
+            painter.rect_filled(strip_rect, rounding, strip_bg);
+            // Flatten bottom corners of strip_rect slightly so it meets card body cleanly
+            if strip_h > 6.0 {
+                let bottom_fill = Rect::from_min_size(
+                    Pos2::new(strip_rect.min.x, strip_rect.max.y - rounding * 0.5),
+                    Vec2::new(strip_rect.width(), rounding * 0.5),
+                );
+                painter.rect_filled(bottom_fill, 0.0, strip_bg);
+            }
+
             painter.rect_stroke(
                 node_rect,
-                (6.0 * scale).clamp(3.0, 6.0),
-                Stroke::new((1.2 * scale).clamp(0.8, 1.4), Color32::from_rgb(203, 213, 225)),
+                rounding,
+                Stroke::new(
+                    if is_hovered { 1.4 } else { (1.1 * scale).clamp(0.8, 1.3) },
+                    if is_hovered { accent_col } else { Color32::from_rgb(203, 213, 225) },
+                ),
                 egui::StrokeKind::Inside,
             );
 
-            // Header accent bar
-            let strip_h = (17.0 * scale).clamp(9.0, 18.0);
-            let strip_rect = Rect::from_min_size(node_rect.min, Vec2::new(node_rect.width(), strip_h));
-            let strip_bg = match &node.node_type {
-                NodeType::Source => Color32::from_rgb(238, 242, 255),
-                NodeType::Endpoint => Color32::from_rgb(240, 253, 244),
-                NodeType::Dsp | NodeType::SavedEqPreset(_) => Color32::from_rgb(250, 245, 255),
-                NodeType::TubeWarmer | NodeType::AnalogPreamp => Color32::from_rgb(254, 243, 199),
-                _ => Color32::from_rgb(241, 245, 249),
-            };
-            painter.rect_filled(strip_rect, (5.0 * scale).clamp(2.5, 5.0), strip_bg);
+            // Clipped text painter inside node_rect so text never overflows outside the module card
+            let text_painter = painter.with_clip_rect(node_rect.shrink2(Vec2::new(3.0, 1.0)));
 
-            // Header Text: Icon + Title
-            let font_sz = (10.0 * scale).clamp(7.5, 12.0);
+            // Header Text: Icon + Title (avoid duplicate icon if title already starts with one)
+            let font_sz = (10.0 * scale).clamp(7.2, 11.5);
             let icon_str = Self::get_node_icon(&node.node_type);
-            let title_text = format!("{} {}", icon_str, node.title);
-            let max_chars = if scale < 0.45 { 13 } else { 20 };
-            let display_title = if title_text.chars().count() > max_chars {
-                format!("{}...", title_text.chars().take(max_chars - 2).collect::<String>())
+            let clean_title = node.title.trim();
+            let full_title = if clean_title.starts_with(icon_str) {
+                clean_title.to_string()
             } else {
-                title_text
+                format!("{} {}", icon_str, clean_title)
             };
-            painter.text(
-                Pos2::new(node_rect.min.x + 4.5 * scale.max(0.6), strip_rect.center().y),
+            let approx_char_w = font_sz * 0.56;
+            let max_title_chars = ((node_rect.width() - 10.0) / approx_char_w).floor().max(5.0) as usize;
+            let display_title = if full_title.chars().count() > max_title_chars {
+                format!("{}…", full_title.chars().take(max_title_chars.saturating_sub(1)).collect::<String>())
+            } else {
+                full_title.clone()
+            };
+            text_painter.text(
+                Pos2::new(node_rect.min.x + 5.0 * scale.max(0.6), strip_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 display_title,
                 egui::FontId::proportional(font_sz),
                 Color32::from_rgb(15, 23, 42),
             );
 
-            // Subtext / Parameter summary
-            let sub_font_sz = (8.5 * scale).clamp(6.5, 10.0);
-            let sub_y = node_rect.min.y + strip_h + (node_rect.height() - strip_h) * 0.45;
+            // Subtext / Parameter summary (fitted cleanly to card width)
+            let sub_font_sz = (8.5 * scale).clamp(6.2, 9.8);
+            let sub_y = node_rect.min.y + strip_h + (node_rect.height() - strip_h) * 0.48;
             let param_text = Self::format_preset_node_summary(node);
-            painter.text(
-                Pos2::new(node_rect.min.x + 5.5 * scale.max(0.6), sub_y),
+            let approx_sub_char_w = sub_font_sz * 0.54;
+            let max_sub_chars = ((node_rect.width() - 10.0) / approx_sub_char_w).floor().max(5.0) as usize;
+            let display_sub = if param_text.chars().count() > max_sub_chars {
+                format!("{}…", param_text.chars().take(max_sub_chars.saturating_sub(1)).collect::<String>())
+            } else {
+                param_text.clone()
+            };
+            text_painter.text(
+                Pos2::new(node_rect.min.x + 5.0 * scale.max(0.6), sub_y),
                 egui::Align2::LEFT_CENTER,
-                param_text,
+                display_sub,
                 egui::FontId::proportional(sub_font_sz),
                 Color32::from_rgb(100, 116, 139),
             );
 
             // Port Jack indicators
-            let port_r = (3.2 * scale).clamp(1.8, 3.5);
+            let port_r = (2.8 * scale).clamp(1.8, 3.2);
             if node.node_type != NodeType::Source {
                 let in_jack = Pos2::new(node_rect.min.x, node_rect.center().y);
                 painter.circle_filled(in_jack, port_r, Color32::from_rgb(148, 163, 184));
-                painter.circle_stroke(in_jack, port_r, Stroke::new(1.0, Color32::WHITE));
+                painter.circle_stroke(in_jack, port_r, Stroke::new(0.9, Color32::WHITE));
             }
             if node.node_type != NodeType::Endpoint {
                 let out_jack = Pos2::new(node_rect.max.x, node_rect.center().y);
                 painter.circle_filled(out_jack, port_r, Color32::from_rgb(79, 70, 229));
-                painter.circle_stroke(out_jack, port_r, Stroke::new(1.0, Color32::WHITE));
+                painter.circle_stroke(out_jack, port_r, Stroke::new(0.9, Color32::WHITE));
+            }
+
+            if is_hovered {
+                node_res.on_hover_ui(|ui| {
+                    ui.label(egui::RichText::new(full_title).strong().size(11.5));
+                    if !param_text.is_empty() {
+                        ui.label(egui::RichText::new(param_text).size(10.5).color(Color32::from_rgb(100, 116, 139)));
+                    }
+                });
             }
         }
 
@@ -2303,7 +2354,7 @@ impl LunulaApp {
         let mode_str = if preset.chain_mode == ChainMode::DspActive { "⚡ DSP Active (64-bit)" } else { "🛡️ Bit-Perfect Direct" };
         let watermark = format!("{} • {} Modul • {} Kabel", mode_str, preset.nodes.len(), preset.connections.len());
         painter.text(
-            Pos2::new(canvas_rect.min.x + 8.0, canvas_rect.max.y - 7.0),
+            Pos2::new(canvas_rect.min.x + 10.0, canvas_rect.max.y - 7.0),
             egui::Align2::LEFT_BOTTOM,
             watermark,
             egui::FontId::proportional(9.0),
@@ -2389,23 +2440,33 @@ impl LunulaApp {
         let screen_rect = ctx.input(|i| i.raw.screen_rect).unwrap_or(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
         #[allow(deprecated)]
         let modal_area_id = egui::Id::new("export_preset_modal_area");
+        let modal_w = 780.0f32.min(screen_rect.width() - 32.0);
+        let modal_h = 620.0f32.min(screen_rect.height() - 32.0);
+        let modal_rect = Rect::from_center_size(screen_rect.center(), Vec2::new(modal_w, modal_h));
+
+        // Separate backdrop Area behind the modal so clicks inside the modal never close it
+        egui::Area::new(modal_area_id.with("backdrop"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .fixed_pos(Pos2::ZERO)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(screen_rect, 0.0, Color32::from_black_alpha(170));
+                let backdrop_click = ui.interact(screen_rect, modal_area_id.with("backdrop_click"), egui::Sense::click());
+                if backdrop_click.clicked() {
+                    let clicked_outside = backdrop_click
+                        .interact_pointer_pos()
+                        .map_or(false, |pos| !modal_rect.contains(pos));
+                    if clicked_outside {
+                        close_requested = true;
+                    }
+                }
+            });
 
         egui::Area::new(modal_area_id)
             .order(egui::Order::Foreground)
+            .movable(false)
             .fixed_pos(Pos2::ZERO)
             .show(ctx, |ui| {
-                // Dimmed Frosted Backdrop
-                ui.painter().rect_filled(screen_rect, 0.0, Color32::from_black_alpha(170));
-
-                let backdrop_click = ui.interact(screen_rect, modal_area_id.with("backdrop_click"), egui::Sense::click());
-                if backdrop_click.clicked() {
-                    close_requested = true;
-                }
-
-                let modal_w = 780.0f32.min(screen_rect.width() - 32.0);
-                let modal_h = 620.0f32.min(screen_rect.height() - 32.0);
-                let modal_rect = Rect::from_center_size(screen_rect.center(), Vec2::new(modal_w, modal_h));
-
                 let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(modal_rect));
 
                 egui::Frame::new()

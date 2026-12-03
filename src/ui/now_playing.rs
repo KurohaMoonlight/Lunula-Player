@@ -27,6 +27,154 @@ fn parse_lyric_singer_and_text(raw: &str) -> (Option<&str>, &str) {
     (None, trimmed)
 }
 
+/// Draws a texture with true anti-aliased rounded corners via UV-mapped triangle fan Mesh.
+fn draw_rounded_texture(
+    painter: &egui::Painter,
+    rect: Rect,
+    texture_id: egui::TextureId,
+    rounding: f32,
+    tint: Color32,
+) {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 0.5 || h <= 0.5 {
+        return;
+    }
+    let r = rounding.min(w * 0.5).min(h * 0.5).max(0.0);
+    if r <= 0.5 {
+        painter.image(
+            texture_id,
+            rect,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            tint,
+        );
+        return;
+    }
+
+    let mut mesh = egui::Mesh::with_texture(texture_id);
+    let center = rect.center();
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: Pos2::new(0.5, 0.5),
+        color: tint,
+    });
+
+    let push_pt = |mesh: &mut egui::Mesh, pos: Pos2| {
+        let u = ((pos.x - rect.min.x) / w).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.min.y) / h).clamp(0.0, 1.0);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv: Pos2::new(u, v),
+            color: tint,
+        });
+    };
+
+    let segs = 6usize;
+    let corners = [
+        (Pos2::new(rect.max.x - r, rect.min.y + r), -std::f32::consts::FRAC_PI_2, 0.0),
+        (Pos2::new(rect.max.x - r, rect.max.y - r), 0.0, std::f32::consts::FRAC_PI_2),
+        (Pos2::new(rect.min.x + r, rect.max.y - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+        (Pos2::new(rect.min.x + r, rect.min.y + r), std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2),
+    ];
+
+    for &(c, start_a, end_a) in &corners {
+        for i in 0..=segs {
+            let t = i as f32 / segs as f32;
+            let a = start_a + (end_a - start_a) * t;
+            push_pt(&mut mesh, Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
+        }
+    }
+
+    let rim_count = mesh.vertices.len() as u32 - 1;
+    for i in 1..rim_count {
+        mesh.indices.push(0);
+        mesh.indices.push(i);
+        mesh.indices.push(i + 1);
+    }
+    mesh.indices.push(0);
+    mesh.indices.push(rim_count);
+    mesh.indices.push(1);
+
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Renders modern album art with adaptive colored glow, true rounded corners, crossfade, and hover lift.
+fn draw_modern_cover_art(
+    painter: &egui::Painter,
+    rect: Rect,
+    rounding: f32,
+    texture: Option<&egui::TextureHandle>,
+    glow_color: Option<Color32>,
+    fade_alpha: f32,
+    hover_t: f32,
+    show_hover_badge: bool,
+    fallback_title: &str,
+    fallback_hires: bool,
+) {
+    let lift = hover_t * 1.8;
+    let draw_rect = rect.expand(lift).translate(Vec2::new(0.0, -hover_t * 1.0));
+    let base_glow = glow_color.unwrap_or(Color32::from_rgb(14, 165, 233));
+    let glow_boost = 1.0 + hover_t * 0.45;
+
+    // Multi-layered soft adaptive colored drop-shadow
+    let layers = [
+        (5.5 + hover_t * 2.5, 3.5, (14.0 * glow_boost) as u8),
+        (3.0 + hover_t * 1.5, 2.2, (26.0 * glow_boost) as u8),
+        (1.2 + hover_t * 0.5, 1.2, (38.0 * glow_boost) as u8),
+    ];
+    for (expand, y_off, alpha) in layers {
+        let shadow_rect = draw_rect.expand(expand).translate(Vec2::new(0.0, y_off));
+        painter.rect_filled(
+            shadow_rect,
+            rounding + expand * 0.6,
+            Color32::from_rgba_unmultiplied(base_glow.r(), base_glow.g(), base_glow.b(), alpha),
+        );
+    }
+
+    if let Some(tex) = texture {
+        painter.rect_filled(draw_rect, rounding, Color32::from_rgb(15, 23, 42));
+        let alpha_u8 = (fade_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        draw_rounded_texture(
+            painter,
+            draw_rect,
+            tex.id(),
+            rounding,
+            Color32::from_rgba_unmultiplied(255, 255, 255, alpha_u8),
+        );
+        // Subtle inner highlight rim for glass-like finish
+        painter.rect_stroke(
+            draw_rect,
+            rounding,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, (130.0 + hover_t * 70.0) as u8)),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        crate::ui::components::draw_album_art(
+            painter,
+            draw_rect,
+            fallback_title,
+            fallback_hires,
+        );
+    }
+
+    if show_hover_badge && hover_t > 0.05 {
+        let badge_alpha = (hover_t * 210.0) as u8;
+        let badge_center = Pos2::new(draw_rect.max.x - 10.0, draw_rect.max.y - 10.0);
+        painter.circle_filled(
+            badge_center,
+            8.0,
+            Color32::from_rgba_unmultiplied(15, 23, 42, badge_alpha),
+        );
+        painter.text(
+            badge_center,
+            egui::Align2::CENTER_CENTER,
+            "⤢",
+            egui::FontId::proportional(10.0),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (hover_t * 255.0) as u8),
+        );
+    }
+}
+
 impl LunulaApp {
     pub fn render_ambient_waveform_station(&mut self, ui: &mut egui::Ui) {
         render_card_frame(ui, |ui| {
@@ -36,28 +184,40 @@ impl LunulaApp {
                     let full_header_w = ui.available_width();
                     let is_narrow_header = full_header_w < 560.0;
 
-                    // Album Cover Art Box (56x56 px, or 48x48 on narrow)
+                    // Album Cover Art Box (56x56 px, or 48x48 on narrow) with Adaptive Glow, True Rounding & Click-to-Zoom
                     let art_dim = if is_narrow_header { 48.0 } else { 56.0 };
                     let art_size = Vec2::splat(art_dim);
-                    let (art_rect, _) = ui.allocate_exact_size(art_size, egui::Sense::hover());
-                    let art_painter = ui.painter_at(art_rect);
-
-                    if let Some(ref texture) = self.current_cover_texture {
-                        art_painter.rect_filled(art_rect, 8.0, Color32::from_rgb(15, 23, 42));
-                        art_painter.image(
-                            texture.id(),
-                            art_rect,
-                            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                        art_painter.rect_stroke(art_rect, 8.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(226, 232, 240, 180)), egui::StrokeKind::Outside);
+                    let (art_rect, art_res) = ui.allocate_exact_size(art_size, egui::Sense::click());
+                    let hover_t = ui.ctx().animate_bool(ui.scope_id().with("header_cover_hover"), art_res.hovered());
+                    let fade_alpha = if let Some(t0) = self.cover_fade_start {
+                        let elapsed = ui.ctx().input(|i| i.time) - t0;
+                        let a = (elapsed / 0.28).clamp(0.0, 1.0) as f32;
+                        if a < 1.0 {
+                            ui.ctx().request_repaint();
+                        }
+                        a
                     } else {
-                        crate::ui::components::draw_album_art(
-                            &art_painter,
-                            art_rect,
-                            &self.current_track.title,
-                            self.current_track.bit_depth > 16,
-                        );
+                        1.0
+                    };
+
+                    draw_modern_cover_art(
+                        ui.painter(),
+                        art_rect,
+                        9.0,
+                        self.current_cover_texture.as_ref(),
+                        self.current_cover_color,
+                        fade_alpha,
+                        hover_t,
+                        true,
+                        &self.current_track.title,
+                        self.current_track.bit_depth > 16,
+                    );
+
+                    if art_res.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if art_res.on_hover_text("Klik untuk memperbesar Cover Art").clicked() {
+                        self.show_cover_lightbox = true;
                     }
 
                     ui.add_space(8.0);
@@ -598,25 +758,32 @@ impl LunulaApp {
                 |ui| {
                     if left_width >= 130.0 {
                         let thumb_size = Vec2::splat(36.0);
-                        let (thumb_rect, _) = ui.allocate_exact_size(thumb_size, egui::Sense::hover());
-                        let thumb_painter = ui.painter_at(thumb_rect);
-
-                        if let Some(ref texture) = self.current_cover_texture {
-                            thumb_painter.rect_filled(thumb_rect, 6.0, Color32::from_rgb(15, 23, 42));
-                            thumb_painter.image(
-                                texture.id(),
-                                thumb_rect,
-                                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                            thumb_painter.rect_stroke(thumb_rect, 6.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(226, 232, 240, 150)), egui::StrokeKind::Outside);
+                        let (thumb_rect, thumb_res) = ui.allocate_exact_size(thumb_size, egui::Sense::click());
+                        let thumb_hover = ui.ctx().animate_bool(ui.scope_id().with("deck_cover_hover"), thumb_res.hovered());
+                        let fade_alpha = if let Some(t0) = self.cover_fade_start {
+                            ((ui.ctx().input(|i| i.time) - t0) / 0.28).clamp(0.0, 1.0) as f32
                         } else {
-                            crate::ui::components::draw_album_art(
-                                &thumb_painter,
-                                thumb_rect,
-                                &self.current_track.title,
-                                self.current_track.bit_depth > 16,
-                            );
+                            1.0
+                        };
+
+                        draw_modern_cover_art(
+                            ui.painter(),
+                            thumb_rect,
+                            6.5,
+                            self.current_cover_texture.as_ref(),
+                            self.current_cover_color,
+                            fade_alpha,
+                            thumb_hover,
+                            false,
+                            &self.current_track.title,
+                            self.current_track.bit_depth > 16,
+                        );
+
+                        if thumb_res.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if thumb_res.on_hover_text("Klik untuk memperbesar Cover Art").clicked() {
+                            self.show_cover_lightbox = true;
                         }
 
                         ui.add_space(6.0);
@@ -1489,6 +1656,144 @@ impl LunulaApp {
                 }
             });
         });
+    }
+
+    pub fn render_cover_lightbox_modal(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_cover_lightbox = false;
+            return;
+        }
+
+        let screen = ctx.input(|i| i.raw.screen_rect).unwrap_or_else(|| Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)));
+        let glow_col = self.current_cover_color.unwrap_or(Color32::from_rgb(14, 165, 233));
+
+        // Reset any underlying hover cursor from widgets beneath the modal
+        ctx.set_cursor_icon(egui::CursorIcon::Default);
+
+        // Dimmed full-screen backdrop
+        egui::Area::new(egui::Id::NULL.with("cover_lightbox_backdrop"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_res) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(bg_rect, 0.0, Color32::from_rgba_unmultiplied(15, 23, 42, 165));
+                if bg_res.clicked() {
+                    self.show_cover_lightbox = false;
+                }
+            });
+
+        // Centered Lightbox Card
+        let art_dim = (screen.width().min(screen.height()) * 0.52).clamp(220.0, 340.0);
+        let card_w = art_dim + 44.0;
+        egui::Area::new(egui::Id::NULL.with("cover_lightbox_card"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(255, 255, 255))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(226, 232, 240)))
+                    .corner_radius(20.0)
+                    .inner_margin(egui::Margin::same(22))
+                    .shadow(egui::Shadow {
+                        offset: [0, 18],
+                        blur: 40,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(15, 23, 42, 95),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 44.0);
+                        ui.vertical_centered(|ui| {
+                            // Top bar with subtle label and close button
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("ALBUM ARTWORK")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let close_btn = egui::Button::new(
+                                        egui::RichText::new("✕").strong().size(12.0).color(Color32::from_rgb(71, 85, 105)),
+                                    )
+                                    .fill(Color32::from_rgb(241, 245, 249))
+                                    .corner_radius(12.0)
+                                    .min_size(Vec2::new(26.0, 26.0));
+                                    if ui.add(close_btn).clicked() {
+                                        self.show_cover_lightbox = false;
+                                    }
+                                });
+                            });
+
+                            ui.add_space(10.0);
+
+                            // Large Cover Art with strong ambient colored glow
+                            let (large_rect, _) = ui.allocate_exact_size(Vec2::splat(art_dim), egui::Sense::hover());
+                            draw_modern_cover_art(
+                                ui.painter(),
+                                large_rect,
+                                16.0,
+                                self.current_cover_texture.as_ref(),
+                                Some(glow_col),
+                                1.0,
+                                0.35,
+                                false,
+                                &self.current_track.title,
+                                self.current_track.bit_depth > 16,
+                            );
+
+                            ui.add_space(18.0);
+
+                            // Track Title
+                            ui.label(
+                                egui::RichText::new(&self.current_track.title)
+                                    .strong()
+                                    .size(17.5)
+                                    .color(Color32::from_rgb(15, 23, 42)),
+                            );
+
+                            // Artist & Album
+                            let subtitle = if !self.current_track.album.trim().is_empty() {
+                                format!("{}  •  {}", self.current_track.artist, self.current_track.album)
+                            } else {
+                                self.current_track.artist.clone()
+                            };
+                            if !subtitle.trim().is_empty() {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(subtitle)
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(100, 116, 139)),
+                                );
+                            }
+
+                            // Audiophile spec pill
+                            if self.current_track.duration > 0.0 {
+                                ui.add_space(10.0);
+                                let spec_text = format!(
+                                    "{}  •  {} kHz / {}-bit",
+                                    self.current_track.format,
+                                    self.current_track.sample_rate / 1000,
+                                    self.current_track.bit_depth
+                                );
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), 26))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), 75)))
+                                    .corner_radius(14.0)
+                                    .inner_margin(egui::Margin::symmetric(12, 5))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(spec_text)
+                                                .strong()
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(15, 23, 42)),
+                                        );
+                                    });
+                            }
+                        });
+                    });
+            });
     }
 }
 
